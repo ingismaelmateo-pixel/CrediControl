@@ -37,8 +37,11 @@ export class ErrorBoundary extends React.Component<
       let friendly = 'Ocurrió un problema inesperado. Intenta recargar la página.';
       if (this.state.message.includes('Quota exceeded')) {
         friendly =
-          'Se alcanzó el límite diario gratuito de Cloud Firestore. La cuota se reinicia a medianoche (hora del Pacífico).';
-      } else if (this.state.message.includes('Missing or insufficient permissions')) {
+          'Se alcanzó temporalmente el límite de solicitudes de la base de datos. Intenta nuevamente en unos minutos.';
+      } else if (
+        this.state.message.includes('Missing or insufficient permissions') ||
+        this.state.message.includes('row-level security')
+      ) {
         friendly =
           'No tienes permisos suficientes para acceder a este recurso. Verifica tu sesión e intenta nuevamente.';
       }

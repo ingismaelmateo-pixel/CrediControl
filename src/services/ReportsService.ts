@@ -1,30 +1,18 @@
-import {
-  collection,
-  count,
-  getAggregateFromServer,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  startAfter,
-  sum,
-  where,
-  type QueryConstraint,
-  type QueryDocumentSnapshot,
-} from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { CreditCard } from '../types/finance';
 import type { LedgerPayment, LedgerTransaction } from '../types/transaction';
 import { resolveFilterDateBounds, type ReportFilterState } from '../utils/analytics';
-import { mapFirestorePaymentToModel, mapFirestoreTransactionToModel } from './TransactionService';
+import { mapPaymentRowToModel, mapTransactionRowToModel } from './TransactionService';
 
 export const REPORT_PAGE_SIZE = 20;
 
+export type ReportCursor = number;
+
 export interface PaginatedQueryResult<T> {
   items: T[];
-  lastCursor: QueryDocumentSnapshot | null;
+  lastCursor: ReportCursor | null;
   hasMore: boolean;
-  source: 'firestore-paginated' | 'memory-fallback';
+  source: 'supabase-paginated' | 'memory-fallback';
 }
 
 export interface ServerCurrencyAggregateResult {
@@ -36,241 +24,224 @@ export interface ServerCurrencyAggregateResult {
   paymentsMinor: number;
   receivedIncomesCount: number;
   receivedIncomesMinor: number;
-  source: 'firestore-aggregate' | 'memory-fallback';
+  source: 'supabase-aggregate' | 'memory-fallback';
 }
 
-function buildTransactionQueryConstraints(
-  userId: string,
-  filters: ReportFilterState,
-): QueryConstraint[] {
-  const constraints: QueryConstraint[] = [
-    where('ownerId', '==', userId),
-    where('currency', '==', filters.currency),
-  ];
-
-  if (filters.cardId !== 'ALL') {
-    constraints.push(where('cardId', '==', filters.cardId));
-  }
-  if (filters.category !== 'ALL') {
-    constraints.push(where('category', '==', filters.category));
-  }
-  if (filters.movementType !== 'ALL' && filters.movementType !== 'Pago') {
-    constraints.push(where('type', '==', filters.movementType));
-  }
-  if (filters.statusFilter !== 'ALL') {
-    constraints.push(where('status', '==', filters.statusFilter));
-  }
-
-  const { startDate, endDate } = resolveFilterDateBounds(filters);
-  if (startDate) {
-    constraints.push(where('date', '>=', startDate));
-  }
-  if (endDate) {
-    constraints.push(where('date', '<=', endDate));
-  }
-
-  return constraints;
-}
-
-/**
- * Fetches a single paginated slice of transactions directly from Firestore
- * using composite indexes + startAfter cursor without downloading full history.
- */
 export async function fetchPaginatedTransactions(params: {
   userId: string;
   filters: ReportFilterState;
   cards: CreditCard[];
   pageSize?: number;
-  cursor?: QueryDocumentSnapshot | null;
+  cursor?: ReportCursor | null;
 }): Promise<PaginatedQueryResult<LedgerTransaction>> {
-  const pageSize = params.pageSize ?? REPORT_PAGE_SIZE;
-  const colRef = collection(db, `users/${params.userId}/transactions`);
-  const constraints = buildTransactionQueryConstraints(params.userId, params.filters);
-
-  constraints.push(orderBy('date', 'desc'));
-  if (params.cursor) {
-    constraints.push(startAfter(params.cursor));
+  if (!isSupabaseConfigured) {
+    return { items: [], lastCursor: null, hasMore: false, source: 'memory-fallback' };
   }
-  constraints.push(limit(pageSize + 1));
+
+  const pageSize = params.pageSize ?? REPORT_PAGE_SIZE;
+  const offset = typeof params.cursor === 'number' && params.cursor >= 0 ? params.cursor : 0;
 
   try {
-    const snap = await getDocs(query(colRef, ...constraints));
-    const hasMore = snap.docs.length > pageSize;
-    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-    let items = docs.map((d) => mapFirestoreTransactionToModel(d.id, d.data()));
+    let q = supabase
+      .from('transactions')
+      .select('*')
+      .eq('owner_id', params.userId)
+      .eq('currency', params.filters.currency);
 
-    // Bank filter applied cleanly on the small page slice if combined with equality filters
-    if (params.filters.bank !== 'ALL') {
-      const bankCardIds = new Set(
-        params.cards
-          .filter((c) => c.bank.toLowerCase() === params.filters.bank.toLowerCase())
-          .map((c) => c.id),
-      );
-      items = items.filter((tx) => bankCardIds.has(tx.cardId));
+    if (params.filters.cardId !== 'ALL') {
+      q = q.eq('card_id', params.filters.cardId);
     }
+    if (params.filters.category !== 'ALL') {
+      q = q.eq('category', params.filters.category);
+    }
+    if (params.filters.movementType !== 'ALL' && params.filters.movementType !== 'Pago') {
+      q = q.eq('type', params.filters.movementType);
+    }
+    if (params.filters.statusFilter !== 'ALL') {
+      q = q.eq('status', params.filters.statusFilter);
+    }
+
+    const { startDate, endDate } = resolveFilterDateBounds(params.filters);
+    if (startDate) q = q.gte('date', startDate);
+    if (endDate) q = q.lte('date', endDate);
+
+    if (params.filters.bank !== 'ALL') {
+      const bankCardIds = params.cards
+        .filter((c) => c.bank.toLowerCase() === params.filters.bank.toLowerCase())
+        .map((c) => c.id);
+      if (bankCardIds.length === 0) {
+        return { items: [], lastCursor: null, hasMore: false, source: 'supabase-paginated' };
+      }
+      q = q.in('card_id', bankCardIds);
+    }
+
+    const { data, error } = await q
+      .order('date', { ascending: false })
+      .range(offset, offset + pageSize);
+
+    if (error) throw error;
+
+    const rows = data ?? [];
+    const hasMore = rows.length > pageSize;
+    const sliced = hasMore ? rows.slice(0, pageSize) : rows;
+    const items = sliced.map((r) => mapTransactionRowToModel(String(r.id), r as Record<string, unknown>));
 
     return {
       items,
-      lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+      lastCursor: hasMore ? offset + pageSize : null,
       hasMore,
-      source: 'firestore-paginated',
+      source: 'supabase-paginated',
     };
   } catch {
-    return {
-      items: [],
-      lastCursor: null,
-      hasMore: false,
-      source: 'memory-fallback',
-    };
+    return { items: [], lastCursor: null, hasMore: false, source: 'memory-fallback' };
   }
 }
 
-/**
- * Fetches a single paginated slice of payments directly from Firestore
- * using cursor pagination (limit + startAfter).
- */
 export async function fetchPaginatedPayments(params: {
   userId: string;
   filters: ReportFilterState;
   cards: CreditCard[];
   pageSize?: number;
-  cursor?: QueryDocumentSnapshot | null;
+  cursor?: ReportCursor | null;
 }): Promise<PaginatedQueryResult<LedgerPayment>> {
+  if (!isSupabaseConfigured) {
+    return { items: [], lastCursor: null, hasMore: false, source: 'memory-fallback' };
+  }
+
   const pageSize = params.pageSize ?? REPORT_PAGE_SIZE;
-  const colRef = collection(db, `users/${params.userId}/payments`);
-  const constraints: QueryConstraint[] = [
-    where('ownerId', '==', params.userId),
-    where('currency', '==', params.filters.currency),
-  ];
-
-  if (params.filters.cardId !== 'ALL') {
-    constraints.push(where('cardId', '==', params.filters.cardId));
-  }
-  if (params.filters.statusFilter !== 'ALL') {
-    constraints.push(where('status', '==', params.filters.statusFilter));
-  }
-
-  const { startDate, endDate } = resolveFilterDateBounds(params.filters);
-  if (startDate) {
-    constraints.push(where('date', '>=', startDate));
-  }
-  if (endDate) {
-    constraints.push(where('date', '<=', endDate));
-  }
-
-  constraints.push(orderBy('date', 'desc'));
-  if (params.cursor) {
-    constraints.push(startAfter(params.cursor));
-  }
-  constraints.push(limit(pageSize + 1));
+  const offset = typeof params.cursor === 'number' && params.cursor >= 0 ? params.cursor : 0;
 
   try {
-    const snap = await getDocs(query(colRef, ...constraints));
-    const hasMore = snap.docs.length > pageSize;
-    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-    let items = docs.map((d) => mapFirestorePaymentToModel(d.id, d.data()));
+    let q = supabase
+      .from('payments')
+      .select('*')
+      .eq('owner_id', params.userId)
+      .eq('currency', params.filters.currency);
+
+    if (params.filters.cardId !== 'ALL') {
+      q = q.eq('card_id', params.filters.cardId);
+    }
+    if (params.filters.statusFilter !== 'ALL') {
+      q = q.eq('status', params.filters.statusFilter);
+    }
+
+    const { startDate, endDate } = resolveFilterDateBounds(params.filters);
+    if (startDate) q = q.gte('date', startDate);
+    if (endDate) q = q.lte('date', endDate);
 
     if (params.filters.bank !== 'ALL') {
-      const bankCardIds = new Set(
-        params.cards
-          .filter((c) => c.bank.toLowerCase() === params.filters.bank.toLowerCase())
-          .map((c) => c.id),
-      );
-      items = items.filter((pay) => bankCardIds.has(pay.cardId));
+      const bankCardIds = params.cards
+        .filter((c) => c.bank.toLowerCase() === params.filters.bank.toLowerCase())
+        .map((c) => c.id);
+      if (bankCardIds.length === 0) {
+        return { items: [], lastCursor: null, hasMore: false, source: 'supabase-paginated' };
+      }
+      q = q.in('card_id', bankCardIds);
     }
+
+    const { data, error } = await q
+      .order('date', { ascending: false })
+      .range(offset, offset + pageSize);
+
+    if (error) throw error;
+
+    const rows = data ?? [];
+    const hasMore = rows.length > pageSize;
+    const sliced = hasMore ? rows.slice(0, pageSize) : rows;
+    const items = sliced.map((r) => mapPaymentRowToModel(String(r.id), r as Record<string, unknown>));
 
     return {
       items,
-      lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+      lastCursor: hasMore ? offset + pageSize : null,
       hasMore,
-      source: 'firestore-paginated',
+      source: 'supabase-paginated',
     };
   } catch {
-    return {
-      items: [],
-      lastCursor: null,
-      hasMore: false,
-      source: 'memory-fallback',
-    };
+    return { items: [], lastCursor: null, hasMore: false, source: 'memory-fallback' };
   }
 }
 
-/**
- * Executes server-side Firestore aggregations (`sum`, `count`) for a filtered period & currency
- * so totals can be audited across large historical histories without downloading every document.
- */
 export async function fetchServerReportAggregates(params: {
   userId: string;
   filters: ReportFilterState;
 }): Promise<ServerCurrencyAggregateResult | null> {
+  if (!isSupabaseConfigured) return null;
   const { startDate, endDate } = resolveFilterDateBounds(params.filters);
-  const dateRange: QueryConstraint[] = [];
-  if (startDate) dateRange.push(where('date', '>=', startDate));
-  if (endDate) dateRange.push(where('date', '<=', endDate));
-
-  const cardFilter =
-    params.filters.cardId !== 'ALL' ? [where('cardId', '==', params.filters.cardId)] : [];
 
   try {
-    const txCol = collection(db, `users/${params.userId}/transactions`);
-    const payCol = collection(db, `users/${params.userId}/payments`);
-    const incCol = collection(db, `users/${params.userId}/incomes`);
+    let txQ = supabase
+      .from('transactions')
+      .select('direction, amount_minor')
+      .eq('owner_id', params.userId)
+      .eq('currency', params.filters.currency)
+      .eq('status', 'Contabilizado');
+    let payQ = supabase
+      .from('payments')
+      .select('amount_minor')
+      .eq('owner_id', params.userId)
+      .eq('currency', params.filters.currency)
+      .eq('status', 'Contabilizado');
+    let incQ = supabase
+      .from('incomes')
+      .select('amount_minor')
+      .eq('owner_id', params.userId)
+      .eq('currency', params.filters.currency)
+      .eq('status', 'Recibido');
 
-    const chargesQ = query(
-      txCol,
-      where('ownerId', '==', params.userId),
-      where('currency', '==', params.filters.currency),
-      where('direction', '==', 'charge'),
-      where('status', '==', 'Contabilizado'),
-      ...cardFilter,
-      ...dateRange,
+    if (params.filters.cardId !== 'ALL') {
+      txQ = txQ.eq('card_id', params.filters.cardId);
+      payQ = payQ.eq('card_id', params.filters.cardId);
+    }
+    if (startDate) {
+      txQ = txQ.gte('date', startDate);
+      payQ = payQ.gte('date', startDate);
+      incQ = incQ.gte('date', startDate);
+    }
+    if (endDate) {
+      txQ = txQ.lte('date', endDate);
+      payQ = payQ.lte('date', endDate);
+      incQ = incQ.lte('date', endDate);
+    }
+
+    const [txRes, payRes, incRes] = await Promise.all([txQ, payQ, incQ]);
+    if (txRes.error || payRes.error || incRes.error) {
+      return null;
+    }
+
+    let chargesCount = 0;
+    let chargesMinor = 0;
+    let creditsCount = 0;
+    let creditsMinor = 0;
+    for (const row of txRes.data ?? []) {
+      const amt = Math.round(Number(row.amount_minor ?? 0));
+      if (row.direction === 'credit') {
+        creditsCount++;
+        creditsMinor += amt;
+      } else {
+        chargesCount++;
+        chargesMinor += amt;
+      }
+    }
+
+    const payments = payRes.data ?? [];
+    const paymentsMinor = payments.reduce((sum, r) => sum + Math.round(Number(r.amount_minor ?? 0)), 0);
+
+    const incomes = incRes.data ?? [];
+    const receivedIncomesMinor = incomes.reduce(
+      (sum, r) => sum + Math.round(Number(r.amount_minor ?? 0)),
+      0,
     );
-
-    const creditsQ = query(
-      txCol,
-      where('ownerId', '==', params.userId),
-      where('currency', '==', params.filters.currency),
-      where('direction', '==', 'credit'),
-      where('status', '==', 'Contabilizado'),
-      ...cardFilter,
-      ...dateRange,
-    );
-
-    const paymentsQ = query(
-      payCol,
-      where('ownerId', '==', params.userId),
-      where('currency', '==', params.filters.currency),
-      where('status', '==', 'Contabilizado'),
-      where('amountUnit', '==', 'minor'),
-      ...cardFilter,
-      ...dateRange,
-    );
-
-    const incomesQ = query(
-      incCol,
-      where('ownerId', '==', params.userId),
-      where('currency', '==', params.filters.currency),
-      where('status', '==', 'Recibido'),
-      ...dateRange,
-    );
-
-    const [chargesSnap, creditsSnap, paymentsSnap, incomesSnap] = await Promise.all([
-      getAggregateFromServer(chargesQ, { count: count(), total: sum('amount') }),
-      getAggregateFromServer(creditsQ, { count: count(), total: sum('amount') }),
-      getAggregateFromServer(paymentsQ, { count: count(), total: sum('amount') }),
-      getAggregateFromServer(incomesQ, { count: count(), total: sum('amount') }),
-    ]);
 
     return {
-      chargesCount: chargesSnap.data().count,
-      chargesMinor: Math.round(Number(chargesSnap.data().total || 0)),
-      creditsCount: creditsSnap.data().count,
-      creditsMinor: Math.round(Number(creditsSnap.data().total || 0)),
-      paymentsCount: paymentsSnap.data().count,
-      paymentsMinor: Math.round(Number(paymentsSnap.data().total || 0)),
-      receivedIncomesCount: incomesSnap.data().count,
-      receivedIncomesMinor: Math.round(Number(incomesSnap.data().total || 0)),
-      source: 'firestore-aggregate',
+      chargesCount,
+      chargesMinor,
+      creditsCount,
+      creditsMinor,
+      paymentsCount: payments.length,
+      paymentsMinor,
+      receivedIncomesCount: incomes.length,
+      receivedIncomesMinor,
+      source: 'supabase-aggregate',
     };
   } catch {
     return null;

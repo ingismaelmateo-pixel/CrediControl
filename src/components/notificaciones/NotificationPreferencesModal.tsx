@@ -117,7 +117,7 @@ export function NotificationPreferencesModal({
     try {
       const res = await registerPushDevice(deviceLabel);
       if (res.ok) {
-        toast.success('Dispositivo vinculado para notificaciones push (FCM).');
+        toast.success('Dispositivo vinculado con Supabase Realtime.');
       } else {
         toast.error(res.error || 'No se pudo activar push en este dispositivo.');
       }
@@ -336,7 +336,7 @@ export function NotificationPreferencesModal({
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-bold text-[#0F2749]">
-                      Estado de Push (Firebase Cloud Messaging)
+                      Estado de notificaciones (Supabase Realtime)
                     </p>
                     <p className="mt-0.5 text-xs text-slate-600">{pushEnv.statusMessage}</p>
                   </div>
@@ -356,9 +356,9 @@ export function NotificationPreferencesModal({
                     </p>
                   </div>
                   <div className="rounded-xl bg-slate-50 px-3 py-2">
-                    <p className="text-[10px] font-semibold text-slate-500">Clave VAPID</p>
+                    <p className="text-[10px] font-semibold text-slate-500">Web Push externo</p>
                     <p className="text-xs font-bold text-[#0F2749]">
-                      {pushEnv.hasVapidKey ? 'Configurada' : 'Pendiente'}
+                      {pushEnv.hasVapidKey ? 'Configurado' : 'Opcional'}
                     </p>
                   </div>
                   <div className="rounded-xl bg-slate-50 px-3 py-2">

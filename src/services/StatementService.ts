@@ -1,22 +1,13 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  runTransaction,
-  serverTimestamp,
-  where,
+  assertSupabaseConfigured,
+  createPrivateSignedUrl,
+  handleSupabaseError,
+  isSupabaseConfigured,
+  OperationType,
+  supabase,
+  SUPABASE_STORAGE_BUCKET,
   type Unsubscribe,
-} from 'firebase/firestore';
-import {
-  deleteObject,
-  getDownloadURL,
-  ref as storageRef,
-  uploadBytes,
-} from 'firebase/storage';
-import { db, handleFirestoreError, OperationType, storage } from '../lib/firebase';
+} from '../lib/supabase';
 import type {
   ReconciliationStatus,
   StatementAttachment,
@@ -27,7 +18,6 @@ import type {
   UnidentifiedMovement,
 } from '../types/statement';
 import type { Currency } from '../types/finance';
-import { toMinorUnits } from '../utils/calculations';
 import { generateSafeId, getCycleDateRange } from '../utils/finance';
 import { sanitizeStorageFileName, validatePdfFile } from '../utils/statements';
 
@@ -55,17 +45,6 @@ export interface SaveStatementInput {
   attachment?: StatementAttachment | null;
   reconciledSnapshot?: StatementSnapshot | null;
   reconciledAt?: string | null;
-}
-
-function toTimestampMillis(ts: unknown): number {
-  if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
-    return (ts as { toMillis: () => number }).toMillis();
-  }
-  if (typeof ts === 'string') {
-    const ms = Date.parse(ts);
-    return Number.isNaN(ms) ? 0 : ms;
-  }
-  return 0;
 }
 
 function parseUnidentifiedItems(raw: unknown): UnidentifiedMovement[] {
@@ -125,96 +104,86 @@ function parseSnapshot(raw: unknown): StatementSnapshot | null {
   };
 }
 
-/**
- * Maps both canonical Phase 5 V2 documents (minor integer units) and legacy Phase 1 V1 documents.
- */
-export function mapFirestoreStatementToModel(
+export function mapStatementRowToModel(
   id: string,
   data: Record<string, unknown>,
 ): StatementRecord {
-  const isV2 = data.amountUnit === 'minor';
   const period = String(data.period ?? '');
-  const cutoffDate = String(data.cutoffDate ?? '');
-  const dueDate = String(data.dueDate ?? '');
+  const cutoffDate = String(data.cutoff_date ?? data.cutoffDate ?? '');
+  const dueDate = String(data.due_date ?? data.dueDate ?? '');
   const defaultDay = Number(cutoffDate.split('-')[2]) || 15;
   const fallbackRange = period ? getCycleDateRange(period, defaultDay) : { startDate: cutoffDate };
 
-  if (isV2) {
-    const rawStatus = String(data.reconciliationStatus ?? 'pending');
-    const status: ReconciliationStatus =
-      rawStatus === 'reconciled' || rawStatus === 'in_review' ? rawStatus : 'pending';
+  const rawStatus = String(data.reconciliation_status ?? data.reconciliationStatus ?? 'pending');
+  const status: ReconciliationStatus =
+    rawStatus === 'reconciled' || rawStatus === 'in_review' ? rawStatus : 'pending';
 
-    return {
-      id,
-      ownerId: String(data.ownerId ?? ''),
-      cardId: String(data.cardId ?? ''),
-      period,
-      currency: data.currency === 'USD' ? 'USD' : 'DOP',
-      cycleStartDate: String(data.cycleStartDate ?? fallbackRange.startDate),
-      cutoffDate,
-      dueDate,
-      datesConfirmedFromBank: Boolean(data.datesConfirmedFromBank),
-      previousBalanceMinor: Math.round(Number(data.previousBalanceMinor ?? 0)),
-      bankPurchasesMinor: Math.round(Number(data.bankPurchasesMinor ?? 0)),
-      bankPaymentsMinor: Math.round(Number(data.bankPaymentsMinor ?? 0)),
-      bankCreditsMinor: Math.round(Number(data.bankCreditsMinor ?? 0)),
-      bankInterestMinor: Math.round(Number(data.bankInterestMinor ?? 0)),
-      bankFeesMinor: Math.round(Number(data.bankFeesMinor ?? 0)),
-      bankBalanceAtCutoffMinor: Math.round(Number(data.bankBalanceAtCutoffMinor ?? 0)),
-      minimumPaymentMinor:
-        data.minimumPaymentMinor === null || data.minimumPaymentMinor === undefined
-          ? null
-          : Math.round(Number(data.minimumPaymentMinor)),
-      fullPaymentToAvoidInterestMinor:
-        data.fullPaymentToAvoidInterestMinor === null ||
-        data.fullPaymentToAvoidInterestMinor === undefined
-          ? null
-          : Math.round(Number(data.fullPaymentToAvoidInterestMinor)),
-      reconciliationStatus: status,
-      unidentifiedItems: parseUnidentifiedItems(data.unidentifiedItems),
-      attachment: parseAttachment(data.attachment),
-      reconciledSnapshot: parseSnapshot(data.reconciledSnapshot),
-      reconciledAt: typeof data.reconciledAt === 'string' ? data.reconciledAt : null,
-      notes: String(data.notes ?? ''),
-      amountUnit: 'minor',
-      isLegacyV1: false,
-      createdAt: data.createdAt,
-      updatedAt: data.updatedAt,
-    };
-  }
+  const minVal = data.minimum_payment_minor ?? data.minimumPaymentMinor;
+  const fullVal = data.full_payment_to_avoid_interest_minor ?? data.fullPaymentToAvoidInterestMinor;
 
-  // Legacy V1 conversion (do NOT invent payments if 0)
-  const legacyMin = Number(data.minimumPayment ?? 0);
-  const legacyFull = Number(data.fullPaymentToAvoidInterest ?? 0);
   return {
     id,
-    ownerId: String(data.ownerId ?? ''),
-    cardId: String(data.cardId ?? ''),
+    ownerId: String(data.owner_id ?? data.ownerId ?? ''),
+    cardId: String(data.card_id ?? data.cardId ?? ''),
     period,
     currency: data.currency === 'USD' ? 'USD' : 'DOP',
-    cycleStartDate: fallbackRange.startDate,
+    cycleStartDate: String(data.cycle_start_date ?? data.cycleStartDate ?? fallbackRange.startDate),
     cutoffDate,
     dueDate,
-    datesConfirmedFromBank: false,
-    previousBalanceMinor: toMinorUnits(Number(data.previousBalance ?? 0)),
-    bankPurchasesMinor: 0,
-    bankPaymentsMinor: 0,
-    bankCreditsMinor: toMinorUnits(Number(data.bankCredits ?? 0)),
-    bankInterestMinor: toMinorUnits(Number(data.bankInterest ?? 0)),
-    bankFeesMinor: toMinorUnits(Number(data.bankFees ?? 0)),
-    bankBalanceAtCutoffMinor: toMinorUnits(Number(data.bankBalanceAtCutoff ?? 0)),
-    minimumPaymentMinor: legacyMin > 0 ? toMinorUnits(legacyMin) : null,
-    fullPaymentToAvoidInterestMinor: legacyFull > 0 ? toMinorUnits(legacyFull) : null,
-    reconciliationStatus: 'pending',
-    unidentifiedItems: [],
-    attachment: null,
-    reconciledSnapshot: null,
-    reconciledAt: null,
+    datesConfirmedFromBank: Boolean(data.dates_confirmed_from_bank ?? data.datesConfirmedFromBank),
+    previousBalanceMinor: Math.round(Number(data.previous_balance_minor ?? data.previousBalanceMinor ?? 0)),
+    bankPurchasesMinor: Math.round(Number(data.bank_purchases_minor ?? data.bankPurchasesMinor ?? 0)),
+    bankPaymentsMinor: Math.round(Number(data.bank_payments_minor ?? data.bankPaymentsMinor ?? 0)),
+    bankCreditsMinor: Math.round(Number(data.bank_credits_minor ?? data.bankCreditsMinor ?? 0)),
+    bankInterestMinor: Math.round(Number(data.bank_interest_minor ?? data.bankInterestMinor ?? 0)),
+    bankFeesMinor: Math.round(Number(data.bank_fees_minor ?? data.bankFeesMinor ?? 0)),
+    bankBalanceAtCutoffMinor: Math.round(
+      Number(data.bank_balance_at_cutoff_minor ?? data.bankBalanceAtCutoffMinor ?? 0),
+    ),
+    minimumPaymentMinor: minVal === null || minVal === undefined ? null : Math.round(Number(minVal)),
+    fullPaymentToAvoidInterestMinor:
+      fullVal === null || fullVal === undefined ? null : Math.round(Number(fullVal)),
+    reconciliationStatus: status,
+    unidentifiedItems: parseUnidentifiedItems(data.unidentified_items ?? data.unidentifiedItems),
+    attachment: parseAttachment(data.attachment),
+    reconciledSnapshot: parseSnapshot(data.reconciled_snapshot ?? data.reconciledSnapshot),
+    reconciledAt:
+      typeof data.reconciled_at === 'string'
+        ? data.reconciled_at
+        : typeof data.reconciledAt === 'string'
+          ? data.reconciledAt
+          : null,
     notes: String(data.notes ?? ''),
     amountUnit: 'minor',
-    isLegacyV1: true,
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
+    isLegacyV1: false,
+    createdAt: data.created_at ?? data.createdAt,
+    updatedAt: data.updated_at ?? data.updatedAt,
+  };
+}
+
+export const mapFirestoreStatementToModel = mapStatementRowToModel;
+
+function mapStatementAuditRow(row: Record<string, unknown>): StatementAuditEntry {
+  return {
+    id: String(row.id ?? ''),
+    ownerId: String(row.owner_id ?? ''),
+    statementId: String(row.statement_id ?? ''),
+    action: (row.action as StatementAuditAction) ?? 'updated',
+    reason: String(row.reason ?? ''),
+    previousStatus: row.previous_status ? (row.previous_status as ReconciliationStatus) : undefined,
+    newStatus: row.new_status ? (row.new_status as ReconciliationStatus) : undefined,
+    previousBalanceMinor:
+      row.previous_balance_minor !== null && row.previous_balance_minor !== undefined
+        ? Math.round(Number(row.previous_balance_minor))
+        : undefined,
+    newBalanceMinor:
+      row.new_balance_minor !== null && row.new_balance_minor !== undefined
+        ? Math.round(Number(row.new_balance_minor))
+        : undefined,
+    previousCutoffDate:
+      typeof row.previous_cutoff_date === 'string' ? row.previous_cutoff_date : undefined,
+    newCutoffDate: typeof row.new_cutoff_date === 'string' ? row.new_cutoff_date : undefined,
+    createdAt: row.created_at,
   };
 }
 
@@ -223,51 +192,82 @@ export function subscribeToStatementAuditLog(
   statementId: string,
   onData: (entries: StatementAuditEntry[]) => void,
 ): Unsubscribe {
-  const path = `users/${userId}/statements/${statementId}/auditLog`;
-  return onSnapshot(
-    query(collection(db, path), where('ownerId', '==', userId), limit(60)),
-    (snap) => {
-      const items = snap.docs
-        .map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<StatementAuditEntry, 'id'>),
-        }))
-        .sort((a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt));
-      onData(items);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, path),
-  );
+  if (!isSupabaseConfigured) {
+    onData([]);
+    return () => {};
+  }
+
+  let active = true;
+  const fetchLogs = async () => {
+    const { data, error } = await supabase
+      .from('statement_audit_logs')
+      .select('*')
+      .eq('owner_id', userId)
+      .eq('statement_id', statementId)
+      .order('created_at', { ascending: false })
+      .limit(60);
+    if (!active) return;
+    if (error) {
+      handleSupabaseError(error, OperationType.LIST, `statement_audit_logs/${statementId}`);
+    }
+    onData((data ?? []).map((r) => mapStatementAuditRow(r as Record<string, unknown>)));
+  };
+
+  void fetchLogs().catch(() => onData([]));
+
+  const channel = supabase
+    .channel(`stmt_audit:${userId}:${statementId}:${Date.now()}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'statement_audit_logs',
+        filter: `owner_id=eq.${userId}`,
+      },
+      () => {
+        void fetchLogs().catch(() => {});
+      },
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
-function buildV2FirestorePayload(
+function buildStatementDbRow(
+  id: string,
   userId: string,
   input: SaveStatementInput,
   existing?: StatementRecord,
 ) {
   return {
-    ownerId: userId,
-    cardId: input.cardId,
+    id,
+    owner_id: userId,
+    card_id: input.cardId,
     period: input.period,
     currency: input.currency,
-    cycleStartDate: input.cycleStartDate,
-    cutoffDate: input.cutoffDate,
-    dueDate: input.dueDate,
-    datesConfirmedFromBank: Boolean(input.datesConfirmedFromBank),
-    previousBalanceMinor: Math.round(input.previousBalanceMinor),
-    bankPurchasesMinor: Math.round(input.bankPurchasesMinor),
-    bankPaymentsMinor: Math.round(input.bankPaymentsMinor),
-    bankCreditsMinor: Math.round(input.bankCreditsMinor),
-    bankInterestMinor: Math.round(input.bankInterestMinor),
-    bankFeesMinor: Math.round(input.bankFeesMinor),
-    bankBalanceAtCutoffMinor: Math.round(input.bankBalanceAtCutoffMinor),
-    minimumPaymentMinor:
+    cycle_start_date: input.cycleStartDate,
+    cutoff_date: input.cutoffDate,
+    due_date: input.dueDate,
+    dates_confirmed_from_bank: Boolean(input.datesConfirmedFromBank),
+    previous_balance_minor: Math.round(input.previousBalanceMinor),
+    bank_purchases_minor: Math.round(input.bankPurchasesMinor),
+    bank_payments_minor: Math.round(input.bankPaymentsMinor),
+    bank_credits_minor: Math.round(input.bankCreditsMinor),
+    bank_interest_minor: Math.round(input.bankInterestMinor),
+    bank_fees_minor: Math.round(input.bankFeesMinor),
+    bank_balance_at_cutoff_minor: Math.round(input.bankBalanceAtCutoffMinor),
+    minimum_payment_minor:
       input.minimumPaymentMinor === null ? null : Math.round(input.minimumPaymentMinor),
-    fullPaymentToAvoidInterestMinor:
+    full_payment_to_avoid_interest_minor:
       input.fullPaymentToAvoidInterestMinor === null
         ? null
         : Math.round(input.fullPaymentToAvoidInterestMinor),
-    reconciliationStatus: input.reconciliationStatus ?? existing?.reconciliationStatus ?? 'pending',
-    unidentifiedItems: (input.unidentifiedItems ?? existing?.unidentifiedItems ?? []).map((item) => ({
+    reconciliation_status: input.reconciliationStatus ?? existing?.reconciliationStatus ?? 'pending',
+    unidentified_items: (input.unidentifiedItems ?? existing?.unidentifiedItems ?? []).map((item) => ({
       id: item.id,
       description: item.description.trim().slice(0, 160),
       date: item.date,
@@ -277,13 +277,13 @@ function buildV2FirestorePayload(
       notes: item.notes.trim().slice(0, 240),
     })),
     attachment: input.attachment !== undefined ? input.attachment : existing?.attachment ?? null,
-    reconciledSnapshot:
+    reconciled_snapshot:
       input.reconciledSnapshot !== undefined
         ? input.reconciledSnapshot
         : existing?.reconciledSnapshot ?? null,
-    reconciledAt: input.reconciledAt !== undefined ? input.reconciledAt : existing?.reconciledAt ?? null,
+    reconciled_at:
+      input.reconciledAt !== undefined ? input.reconciledAt : existing?.reconciledAt ?? null,
     notes: input.notes.trim().slice(0, 400),
-    amountUnit: 'minor' as const,
   };
 }
 
@@ -293,10 +293,8 @@ export async function saveStatementAtomic(
   existing: StatementRecord | null,
   reason = 'Registro de estado de cuenta bancario',
 ): Promise<string> {
+  assertSupabaseConfigured();
   const docId = existing?.id || input.id || generateSafeId('stmt');
-  const path = `users/${userId}/statements/${docId}`;
-  const ref = doc(db, `users/${userId}/statements`, docId);
-  const auditRef = doc(db, `users/${userId}/statements/${docId}/auditLog`, generateSafeId('aud'));
 
   const datesChanged = Boolean(
     existing &&
@@ -311,48 +309,33 @@ export async function saveStatementAtomic(
       : 'updated';
 
   try {
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      const payload = buildV2FirestorePayload(userId, input, existing ?? undefined);
-      if (snap.exists()) {
-        const current = snap.data() as Record<string, unknown>;
-        trx.set(ref, {
-          ...payload,
-          ownerId: String(current.ownerId ?? userId),
-          cardId: String(current.cardId ?? input.cardId),
-          currency: current.currency === 'USD' ? 'USD' : 'DOP',
-          createdAt: current.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        trx.set(ref, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
+    const payload = buildStatementDbRow(docId, userId, input, existing ?? undefined);
+    const { error } = await supabase
+      .from('statement_records')
+      .upsert(payload, { onConflict: 'id' });
+    if (error) throw error;
 
-      const auditPayload: Record<string, unknown> = {
-        ownerId: userId,
-        statementId: docId,
-        action,
-        reason: (reason.trim() || 'Actualización del estado de cuenta').slice(0, 240),
-        newStatus: payload.reconciliationStatus,
-        newBalanceMinor: payload.bankBalanceAtCutoffMinor,
-        newCutoffDate: payload.cutoffDate,
-        createdAt: serverTimestamp(),
-      };
-      if (existing) {
-        auditPayload.previousStatus = existing.reconciliationStatus;
-        auditPayload.previousBalanceMinor = existing.bankBalanceAtCutoffMinor;
-        auditPayload.previousCutoffDate = existing.cutoffDate;
-      }
-      trx.set(auditRef, auditPayload);
+    await supabase.from('statement_audit_logs').insert({
+      id: generateSafeId('aud'),
+      owner_id: userId,
+      statement_id: docId,
+      action,
+      reason: (reason.trim() || 'Actualización del estado de cuenta').slice(0, 240),
+      previous_status: existing?.reconciliationStatus ?? null,
+      new_status: payload.reconciliation_status,
+      previous_balance_minor: existing?.bankBalanceAtCutoffMinor ?? null,
+      new_balance_minor: payload.bank_balance_at_cutoff_minor,
+      previous_cutoff_date: existing?.cutoffDate ?? null,
+      new_cutoff_date: payload.cutoff_date,
     });
+
     return docId;
   } catch (err) {
-    handleFirestoreError(err, existing ? OperationType.UPDATE : OperationType.CREATE, path);
-    throw err;
+    handleSupabaseError(
+      err,
+      existing ? OperationType.UPDATE : OperationType.CREATE,
+      `statement_records/${docId}`,
+    );
   }
 }
 
@@ -363,9 +346,7 @@ export async function updateStatementReconciliationAtomic(
   snapshot: StatementSnapshot | null,
   reason: string,
 ): Promise<void> {
-  const path = `users/${userId}/statements/${existing.id}`;
-  const ref = doc(db, `users/${userId}/statements`, existing.id);
-  const auditRef = doc(db, `users/${userId}/statements/${existing.id}/auditLog`, generateSafeId('aud'));
+  assertSupabaseConfigured();
   const action: StatementAuditAction =
     nextStatus === 'reconciled'
       ? 'reconciled'
@@ -374,41 +355,31 @@ export async function updateStatementReconciliationAtomic(
         : 'updated';
 
   try {
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      if (!snap.exists()) throw new Error('Estado de cuenta no encontrado.');
-      const current = snap.data() as Record<string, unknown>;
-      const payload = buildV2FirestorePayload(
-        userId,
-        {
-          ...existing,
-          reconciliationStatus: nextStatus,
-          reconciledSnapshot: nextStatus === 'reconciled' ? snapshot : existing.reconciledSnapshot,
-          reconciledAt:
-            nextStatus === 'reconciled' ? new Date().toISOString() : existing.reconciledAt,
-        },
-        existing,
-      );
-      trx.set(ref, {
-        ...payload,
-        createdAt: current.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(auditRef, {
-        ownerId: userId,
-        statementId: existing.id,
-        action,
-        reason: reason.trim().slice(0, 240),
-        previousStatus: existing.reconciliationStatus,
-        newStatus: nextStatus,
-        previousBalanceMinor: existing.bankBalanceAtCutoffMinor,
-        newBalanceMinor: existing.bankBalanceAtCutoffMinor,
-        createdAt: serverTimestamp(),
-      });
+    const { error } = await supabase
+      .from('statement_records')
+      .update({
+        reconciliation_status: nextStatus,
+        reconciled_snapshot: nextStatus === 'reconciled' ? snapshot : existing.reconciledSnapshot,
+        reconciled_at:
+          nextStatus === 'reconciled' ? new Date().toISOString() : existing.reconciledAt,
+      })
+      .eq('id', existing.id)
+      .eq('owner_id', userId);
+    if (error) throw error;
+
+    await supabase.from('statement_audit_logs').insert({
+      id: generateSafeId('aud'),
+      owner_id: userId,
+      statement_id: existing.id,
+      action,
+      reason: reason.trim().slice(0, 240),
+      previous_status: existing.reconciliationStatus,
+      new_status: nextStatus,
+      previous_balance_minor: existing.bankBalanceAtCutoffMinor,
+      new_balance_minor: existing.bankBalanceAtCutoffMinor,
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.UPDATE, `statement_records/${existing.id}`);
   }
 }
 
@@ -418,38 +389,35 @@ export async function saveStatementUnidentifiedItemsAtomic(
   items: UnidentifiedMovement[],
   reason: string,
 ): Promise<void> {
-  const path = `users/${userId}/statements/${existing.id}`;
-  const ref = doc(db, `users/${userId}/statements`, existing.id);
-  const auditRef = doc(db, `users/${userId}/statements/${existing.id}/auditLog`, generateSafeId('aud'));
-
+  assertSupabaseConfigured();
   try {
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      if (!snap.exists()) throw new Error('Estado de cuenta no encontrado.');
-      const current = snap.data() as Record<string, unknown>;
-      const payload = buildV2FirestorePayload(
-        userId,
-        { ...existing, unidentifiedItems: items },
-        existing,
-      );
-      trx.set(ref, {
-        ...payload,
-        createdAt: current.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(auditRef, {
-        ownerId: userId,
-        statementId: existing.id,
-        action: 'unidentified_updated',
-        reason: reason.trim().slice(0, 240),
-        previousStatus: existing.reconciliationStatus,
-        newStatus: existing.reconciliationStatus,
-        createdAt: serverTimestamp(),
-      });
+    const cleaned = items.map((item) => ({
+      id: item.id,
+      description: item.description.trim().slice(0, 160),
+      date: item.date,
+      amountMinor: Math.round(item.amountMinor),
+      direction: item.direction,
+      status: item.status,
+      notes: item.notes.trim().slice(0, 240),
+    }));
+    const { error } = await supabase
+      .from('statement_records')
+      .update({ unidentified_items: cleaned })
+      .eq('id', existing.id)
+      .eq('owner_id', userId);
+    if (error) throw error;
+
+    await supabase.from('statement_audit_logs').insert({
+      id: generateSafeId('aud'),
+      owner_id: userId,
+      statement_id: existing.id,
+      action: 'unidentified_updated',
+      reason: reason.trim().slice(0, 240),
+      previous_status: existing.reconciliationStatus,
+      new_status: existing.reconciliationStatus,
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.UPDATE, `statement_records/${existing.id}`);
   }
 }
 
@@ -458,21 +426,19 @@ export async function uploadStatementPdf(
   statementId: string,
   file: File,
 ): Promise<StatementAttachment> {
+  assertSupabaseConfigured();
   const validationError = validatePdfFile(file);
   if (validationError) throw new Error(validationError);
 
   const safeName = sanitizeStorageFileName(file.name);
-  const storagePath = `users/${userId}/statements/${statementId}/${Date.now()}_${safeName}`;
-  const fileRef = storageRef(storage, storagePath);
+  const storagePath = `${userId}/statements/${statementId}/${Date.now()}_${safeName}`;
 
-  await uploadBytes(fileRef, file, {
-    contentType: 'application/pdf',
-    customMetadata: {
-      ownerId: userId,
-      statementId,
-    },
-  });
-  const downloadUrl = await getDownloadURL(fileRef);
+  const { error } = await supabase.storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .upload(storagePath, file, { contentType: 'application/pdf', upsert: false });
+  if (error) throw new Error(error.message || 'No se pudo subir el PDF del estado de cuenta.');
+
+  const downloadUrl = await createPrivateSignedUrl(storagePath);
 
   return {
     fileName: file.name,
@@ -485,9 +451,9 @@ export async function uploadStatementPdf(
 }
 
 export async function deleteStatementPdf(storagePath: string): Promise<void> {
-  if (!storagePath) return;
+  if (!storagePath || !isSupabaseConfigured) return;
   try {
-    await deleteObject(storageRef(storage, storagePath));
+    await supabase.storage.from(SUPABASE_STORAGE_BUCKET).remove([storagePath]);
   } catch {
     // Ignore missing object errors so metadata cleanup still completes cleanly
   }
@@ -499,37 +465,25 @@ export async function setStatementAttachmentAtomic(
   attachment: StatementAttachment | null,
   reason: string,
 ): Promise<void> {
-  const path = `users/${userId}/statements/${existing.id}`;
-  const ref = doc(db, `users/${userId}/statements`, existing.id);
-  const auditRef = doc(db, `users/${userId}/statements/${existing.id}/auditLog`, generateSafeId('aud'));
+  assertSupabaseConfigured();
   const action: StatementAuditAction = attachment ? 'document_attached' : 'document_removed';
-
   try {
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      if (!snap.exists()) throw new Error('Estado de cuenta no encontrado.');
-      const current = snap.data() as Record<string, unknown>;
-      const payload = buildV2FirestorePayload(
-        userId,
-        { ...existing, attachment },
-        existing,
-      );
-      trx.set(ref, {
-        ...payload,
-        createdAt: current.createdAt ?? serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(auditRef, {
-        ownerId: userId,
-        statementId: existing.id,
-        action,
-        reason: reason.trim().slice(0, 240),
-        createdAt: serverTimestamp(),
-      });
+    const { error } = await supabase
+      .from('statement_records')
+      .update({ attachment })
+      .eq('id', existing.id)
+      .eq('owner_id', userId);
+    if (error) throw error;
+
+    await supabase.from('statement_audit_logs').insert({
+      id: generateSafeId('aud'),
+      owner_id: userId,
+      statement_id: existing.id,
+      action,
+      reason: reason.trim().slice(0, 240),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.UPDATE, `statement_records/${existing.id}`);
   }
 }
 
@@ -543,11 +497,11 @@ export async function deleteStatementIfUnreconciled(
   if (statement.attachment?.storagePath) {
     await deleteStatementPdf(statement.attachment.storagePath);
   }
-  const path = `users/${userId}/statements/${statement.id}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/statements`, statement.id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-    throw err;
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('statement_records')
+    .delete()
+    .eq('id', statement.id)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `statement_records/${statement.id}`);
 }

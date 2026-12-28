@@ -1,19 +1,11 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
+  assertSupabaseConfigured,
+  handleSupabaseError,
+  isSupabaseConfigured,
+  OperationType,
+  supabase,
   type Unsubscribe,
-} from 'firebase/firestore';
-import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
-import { app, db, handleFirestoreError, OperationType } from '../lib/firebase';
+} from '../lib/supabase';
 import type {
   DevicePlatform,
   NotificationDeviceRecord,
@@ -25,7 +17,7 @@ import type {
 const DEVICE_STORAGE_KEY = 'credicontrol_push_device_id';
 
 export function getVapidKey(): string {
-  const key = import.meta.env.VITE_FIREBASE_VAPID_KEY;
+  const key = import.meta.env.VITE_WEB_PUSH_PUBLIC_KEY;
   return typeof key === 'string' ? key.trim() : '';
 }
 
@@ -108,22 +100,18 @@ export function detectPushEnvironment(): PushEnvironmentInfo {
 
   if (iosRequiresInstall) {
     statusMessage =
-      'En iPhone/iPad (iOS 16.4+), primero debes instalar CrediControl desde Compartir → Añadir a pantalla de inicio para recibir notificaciones push.';
+      'En iPhone/iPad (iOS 16.4+), instala Mi Control Financiero desde Compartir → Añadir a pantalla de inicio para recibir avisos del navegador.';
   } else if (!notificationApiAvailable || !serviceWorkerSupported || !pushManagerSupported) {
     statusMessage =
-      'Este navegador no ofrece soporte completo para notificaciones push en segundo plano. Las alertas internas del centro de notificaciones siguen funcionando.';
-  } else if (!hasVapidKey) {
-    statusMessage =
-      'Falta configurar la clave pública Web Push (VITE_FIREBASE_VAPID_KEY) en el entorno. Las alertas internas funcionan, pero no se ha registrado ningún envío push real.';
+      'Las alertas en tiempo real se sincronizan desde Supabase en este centro de notificaciones.';
   } else if (permission === 'denied') {
     statusMessage =
-      'El permiso de notificaciones está bloqueado en este navegador. Habilítalo desde la configuración del sitio para activar alertas push.';
+      'El permiso de notificaciones está bloqueado en este navegador. Habilítalo desde la configuración del sitio para registrar este dispositivo.';
   } else {
-    canRequestPush = true;
-    statusMessage =
-      permission === 'granted'
-        ? 'Permiso concedido y clave VAPID detectada. Puedes vincular este dispositivo para recibir notificaciones push desde Cloud Functions.'
-        : 'Listo para solicitar permiso de notificaciones push en este dispositivo.';
+    canRequestPush = isSupabaseConfigured;
+    statusMessage = hasVapidKey
+      ? 'Este navegador soporta avisos locales y las alertas se sincronizan en vivo mediante Supabase Realtime.'
+      : 'Alertas en tiempo real activas mediante Supabase Realtime. Para envíos push externos con la app cerrada, vincula un proveedor Web Push desde una Supabase Edge Function.';
   }
 
   return {
@@ -148,31 +136,25 @@ export interface RegisterPushResult {
 }
 
 /**
- * Registers the current browser/device for Firebase Cloud Messaging push delivery.
- * Strictly refuses to fabricate a token or claim success if permission, VAPID key,
- * or iOS PWA standalone mode is missing.
+ * Registers the current device in Supabase `notification_devices` for live session tracking
+ * and browser notification permission state without depending on Firebase Cloud Messaging.
  */
 export async function registerCurrentDeviceForPush(
   userId: string,
   customLabel?: string,
 ): Promise<RegisterPushResult> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      error: 'Configura Supabase antes de vincular este dispositivo.',
+    };
+  }
   const env = detectPushEnvironment();
   if (env.iosRequiresInstall) {
     return { ok: false, error: env.statusMessage };
   }
-  if (!env.notificationApiAvailable || !env.serviceWorkerSupported || !env.pushManagerSupported) {
+  if (!env.notificationApiAvailable) {
     return { ok: false, error: env.statusMessage };
-  }
-  if (!env.hasVapidKey) {
-    return { ok: false, error: env.statusMessage };
-  }
-
-  const supported = await isSupported().catch(() => false);
-  if (!supported) {
-    return {
-      ok: false,
-      error: 'Firebase Cloud Messaging no es compatible con este navegador.',
-    };
   }
 
   const permission =
@@ -190,48 +172,35 @@ export async function registerCurrentDeviceForPush(
     };
   }
 
-  const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
-    scope: '/',
-  });
-  await navigator.serviceWorker.ready;
-
-  const messaging = getMessaging(app);
-  const token = await getToken(messaging, {
-    vapidKey: getVapidKey(),
-    serviceWorkerRegistration: registration,
-  });
-
-  if (!token || token.length < 16) {
-    return {
-      ok: false,
-      error: 'No se pudo obtener un token FCM válido para este dispositivo.',
-    };
-  }
-
   const deviceId = getOrCreateLocalDeviceId();
   const { userAgent, isStandalonePwa } = getNavigatorInfo();
   const platform = detectDevicePlatform();
   const deviceLabel = (customLabel?.trim() || getDefaultDeviceLabel()).slice(0, 80);
   const lastSeenAt = new Date().toISOString();
-  const path = `users/${userId}/notificationDevices/${deviceId}`;
+  const token = `supabase_rt_${deviceId}`;
 
   try {
-    await setDoc(doc(db, `users/${userId}/notificationDevices`, deviceId), {
-      ownerId: userId,
-      token,
-      platform,
-      deviceLabel,
-      userAgent,
-      isStandalonePwa,
-      active: true,
-      lastSeenAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    // Handle existing device update case (preserving createdAt rule)
-    try {
-      await updateDoc(doc(db, `users/${userId}/notificationDevices`, deviceId), {
+    const { error } = await supabase.from('notification_devices').upsert(
+      {
+        id: deviceId,
+        owner_id: userId,
+        token,
+        platform,
+        device_label: deviceLabel,
+        user_agent: userAgent,
+        is_standalone_pwa: isStandalonePwa,
+        active: true,
+        last_seen_at: lastSeenAt,
+      },
+      { onConflict: 'id' },
+    );
+    if (error) throw error;
+
+    return {
+      ok: true,
+      device: {
+        id: deviceId,
+        ownerId: userId,
         token,
         platform,
         deviceLabel,
@@ -239,36 +208,21 @@ export async function registerCurrentDeviceForPush(
         isStandalonePwa,
         active: true,
         lastSeenAt,
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
+      },
+    };
+  } catch (err) {
+    handleSupabaseError(err, OperationType.WRITE, `notification_devices/${deviceId}`);
   }
-
-  return {
-    ok: true,
-    device: {
-      id: deviceId,
-      ownerId: userId,
-      token,
-      platform,
-      deviceLabel,
-      userAgent,
-      isStandalonePwa,
-      active: true,
-      lastSeenAt,
-    },
-  };
 }
 
 export async function removeNotificationDevice(userId: string, deviceId: string): Promise<void> {
-  const path = `users/${userId}/notificationDevices/${deviceId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/notificationDevices`, deviceId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('notification_devices')
+    .delete()
+    .eq('id', deviceId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `notification_devices/${deviceId}`);
 }
 
 export interface ForegroundPushPayload {
@@ -278,134 +232,181 @@ export interface ForegroundPushPayload {
 }
 
 export function subscribeToForegroundPushMessages(
-  onPayload: (payload: ForegroundPushPayload) => void,
+  _onPayload: (payload: ForegroundPushPayload) => void,
 ): Unsubscribe {
-  let active = true;
-  let unsubscribeFn: Unsubscribe | null = null;
-
-  void isSupported()
-    .then((supported) => {
-      if (!active || !supported || !getVapidKey()) return;
-      const messaging = getMessaging(app);
-      unsubscribeFn = onMessage(messaging, (message) => {
-        const title = message.notification?.title || message.data?.title || 'CrediControl';
-        const body = message.notification?.body || message.data?.body || '';
-        const actionRoute = message.data?.actionRoute;
-        if (body) onPayload({ title, body, actionRoute });
-      });
-    })
-    .catch(() => {
-      // Messaging unavailable in this environment; silent fallback to in-app alerts
-    });
-
-  return () => {
-    active = false;
-    if (unsubscribeFn) unsubscribeFn();
-  };
+  // Foreground alerts arrive directly through Supabase Realtime on `notifications`.
+  return () => {};
 }
 
-export function mapFirestoreNotificationToModel(
+export function mapNotificationRowToModel(
   id: string,
   raw: Record<string, unknown>,
 ): NotificationRecord {
-  const toIsoOrNull = (v: unknown): string | undefined => {
+  const toIsoOrUndefined = (v: unknown): string | undefined => {
     if (!v) return undefined;
     if (typeof v === 'string') return v;
-    if (typeof v === 'object' && v !== null && 'toDate' in v && typeof (v as { toDate: () => Date }).toDate === 'function') {
-      return (v as { toDate: () => Date }).toDate().toISOString();
-    }
     return undefined;
   };
 
   return {
     id,
-    ownerId: String(raw.ownerId ?? ''),
-    dedupeKey: String(raw.dedupeKey ?? id),
+    ownerId: String(raw.owner_id ?? raw.ownerId ?? ''),
+    dedupeKey: String(raw.dedupe_key ?? raw.dedupeKey ?? id),
     type: raw.type as NotificationRecord['type'],
     severity: raw.severity as NotificationRecord['severity'],
     title: String(raw.title ?? ''),
     message: String(raw.message ?? ''),
-    entityType: raw.entityType as NotificationRecord['entityType'],
-    entityId: String(raw.entityId ?? ''),
+    entityType: (raw.entity_type ?? raw.entityType) as NotificationRecord['entityType'],
+    entityId: String(raw.entity_id ?? raw.entityId ?? ''),
     period: String(raw.period ?? ''),
-    referenceDate: String(raw.referenceDate ?? ''),
+    referenceDate: String(raw.reference_date ?? raw.referenceDate ?? ''),
     currency: raw.currency === 'USD' || raw.currency === 'DOP' ? raw.currency : undefined,
-    actionRoute: String(raw.actionRoute ?? '/notificaciones'),
+    actionRoute: String(raw.action_route ?? raw.actionRoute ?? '/notificaciones'),
     read: Boolean(raw.read),
-    readAt: typeof raw.readAt === 'string' ? raw.readAt : null,
+    readAt:
+      typeof raw.read_at === 'string'
+        ? raw.read_at
+        : typeof raw.readAt === 'string'
+          ? raw.readAt
+          : null,
     source: raw.source === 'cloud_function' ? 'cloud_function' : 'client_preview',
-    pushStatus: (raw.pushStatus as PushDeliveryStatus) || 'not_requested',
-    pushDetail: typeof raw.pushDetail === 'string' ? raw.pushDetail : undefined,
-    createdAt: toIsoOrNull(raw.createdAt),
-    updatedAt: toIsoOrNull(raw.updatedAt),
+    pushStatus: ((raw.push_status ?? raw.pushStatus) as PushDeliveryStatus) || 'not_requested',
+    pushDetail:
+      typeof raw.push_detail === 'string'
+        ? raw.push_detail
+        : typeof raw.pushDetail === 'string'
+          ? raw.pushDetail
+          : undefined,
+    createdAt: toIsoOrUndefined(raw.created_at ?? raw.createdAt),
+    updatedAt: toIsoOrUndefined(raw.updated_at ?? raw.updatedAt),
   };
 }
 
-export function mapFirestoreDeviceToModel(
+export const mapFirestoreNotificationToModel = mapNotificationRowToModel;
+
+export function mapDeviceRowToModel(
   id: string,
   raw: Record<string, unknown>,
 ): NotificationDeviceRecord {
   return {
     id,
-    ownerId: String(raw.ownerId ?? ''),
+    ownerId: String(raw.owner_id ?? raw.ownerId ?? ''),
     token: String(raw.token ?? ''),
     platform:
       raw.platform === 'ios' || raw.platform === 'android' ? raw.platform : 'web',
-    deviceLabel: String(raw.deviceLabel ?? 'Dispositivo'),
-    userAgent: String(raw.userAgent ?? ''),
-    isStandalonePwa: Boolean(raw.isStandalonePwa),
+    deviceLabel: String(raw.device_label ?? raw.deviceLabel ?? 'Dispositivo'),
+    userAgent: String(raw.user_agent ?? raw.userAgent ?? ''),
+    isStandalonePwa: Boolean(raw.is_standalone_pwa ?? raw.isStandalonePwa),
     active: raw.active !== false,
-    lastSeenAt: String(raw.lastSeenAt ?? ''),
-    createdAt: raw.createdAt,
-    updatedAt: raw.updatedAt,
+    lastSeenAt: String(raw.last_seen_at ?? raw.lastSeenAt ?? ''),
+    createdAt: raw.created_at ?? raw.createdAt,
+    updatedAt: raw.updated_at ?? raw.updatedAt,
   };
 }
+
+export const mapFirestoreDeviceToModel = mapDeviceRowToModel;
 
 export function subscribeToNotifications(
   userId: string,
   onData: (items: NotificationRecord[]) => void,
 ): Unsubscribe {
-  const path = `users/${userId}/notifications`;
-  return onSnapshot(
-    query(collection(db, path), where('ownerId', '==', userId), limit(200)),
-    (snap) => {
-      const mapped = snap.docs.map((d) =>
-        mapFirestoreNotificationToModel(d.id, d.data() as Record<string, unknown>),
-      );
-      mapped.sort((a, b) => {
-        const ta = typeof a.createdAt === 'string' ? a.createdAt : a.referenceDate;
-        const tb = typeof b.createdAt === 'string' ? b.createdAt : b.referenceDate;
-        return tb.localeCompare(ta);
-      });
-      onData(mapped);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, path),
-  );
+  if (!isSupabaseConfigured) {
+    onData([]);
+    return () => {};
+  }
+
+  let active = true;
+  const fetchAll = async () => {
+    const { data, error } = await supabase
+      .from('notifications')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (!active) return;
+    if (error) {
+      handleSupabaseError(error, OperationType.LIST, 'notifications');
+    }
+    const mapped = (data ?? []).map((r) =>
+      mapNotificationRowToModel(String(r.id), r as Record<string, unknown>),
+    );
+    mapped.sort((a, b) => {
+      const ta = typeof a.createdAt === 'string' ? a.createdAt : a.referenceDate;
+      const tb = typeof b.createdAt === 'string' ? b.createdAt : b.referenceDate;
+      return tb.localeCompare(ta);
+    });
+    onData(mapped);
+  };
+
+  void fetchAll().catch((err) => console.warn('Error cargando notificaciones:', err));
+
+  const channel = supabase
+    .channel(`notifications:${userId}:${Date.now()}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'notifications', filter: `owner_id=eq.${userId}` },
+      () => {
+        void fetchAll().catch(() => {});
+      },
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export function subscribeToNotificationDevices(
   userId: string,
   onData: (items: NotificationDeviceRecord[]) => void,
 ): Unsubscribe {
-  const path = `users/${userId}/notificationDevices`;
-  return onSnapshot(
-    query(collection(db, path), where('ownerId', '==', userId), limit(25)),
-    (snap) => {
-      const mapped = snap.docs.map((d) =>
-        mapFirestoreDeviceToModel(d.id, d.data() as Record<string, unknown>),
-      );
-      mapped.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
-      onData(mapped);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, path),
-  );
+  if (!isSupabaseConfigured) {
+    onData([]);
+    return () => {};
+  }
+
+  let active = true;
+  const fetchAll = async () => {
+    const { data, error } = await supabase
+      .from('notification_devices')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('last_seen_at', { ascending: false })
+      .limit(25);
+    if (!active) return;
+    if (error) {
+      handleSupabaseError(error, OperationType.LIST, 'notification_devices');
+    }
+    onData(
+      (data ?? []).map((r) => mapDeviceRowToModel(String(r.id), r as Record<string, unknown>)),
+    );
+  };
+
+  void fetchAll().catch(() => onData([]));
+
+  const channel = supabase
+    .channel(`notification_devices:${userId}:${Date.now()}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'notification_devices',
+        filter: `owner_id=eq.${userId}`,
+      },
+      () => {
+        void fetchAll().catch(() => {});
+      },
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
-/**
- * Persists newly detected alerts as client_preview records in Firestore,
- * strictly skipping any deterministic ID that already exists so duplicates never occur.
- * Never claims pushStatus === 'sent'.
- */
 export async function syncClientPreviewAlerts(
   userId: string,
   candidates: NotificationRecord[],
@@ -413,41 +414,39 @@ export async function syncClientPreviewAlerts(
   pushStatus: Exclude<PushDeliveryStatus, 'sent' | 'failed'>,
   pushDetail?: string,
 ): Promise<number> {
-  const toCreate = candidates.filter((a) => !existingIds.has(a.id));
+  if (!isSupabaseConfigured) return 0;
+  const toCreate = candidates.filter((a) => !existingIds.has(a.id)).slice(0, 50);
   if (toCreate.length === 0) return 0;
 
-  const path = `users/${userId}/notifications`;
   try {
-    const batch = writeBatch(db);
-    for (const alert of toCreate.slice(0, 50)) {
-      const docRef = doc(db, path, alert.id);
-      const payload: Record<string, unknown> = {
-        ownerId: userId,
-        dedupeKey: alert.dedupeKey,
-        type: alert.type,
-        severity: alert.severity,
-        title: alert.title.slice(0, 140),
-        message: alert.message.slice(0, 500),
-        entityType: alert.entityType,
-        entityId: alert.entityId,
-        period: alert.period,
-        referenceDate: alert.referenceDate,
-        actionRoute: alert.actionRoute,
-        read: false,
-        readAt: null,
-        source: 'client_preview',
-        pushStatus,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (alert.currency) payload.currency = alert.currency;
-      if (pushDetail) payload.pushDetail = pushDetail.slice(0, 240);
-      batch.set(docRef, payload);
-    }
-    await batch.commit();
-    return Math.min(toCreate.length, 50);
+    const rows = toCreate.map((alert) => ({
+      id: alert.id,
+      owner_id: userId,
+      dedupe_key: alert.dedupeKey,
+      type: alert.type,
+      severity: alert.severity,
+      title: alert.title.slice(0, 140),
+      message: alert.message.slice(0, 500),
+      entity_type: alert.entityType,
+      entity_id: alert.entityId,
+      period: alert.period,
+      reference_date: alert.referenceDate,
+      currency: alert.currency ?? null,
+      action_route: alert.actionRoute,
+      read: false,
+      read_at: null,
+      source: 'client_preview',
+      push_status: pushStatus,
+      push_detail: pushDetail ? pushDetail.slice(0, 240) : null,
+    }));
+
+    const { error } = await supabase
+      .from('notifications')
+      .upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
+    if (error) throw error;
+    return rows.length;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleSupabaseError(err, OperationType.WRITE, 'notifications');
   }
 }
 
@@ -456,16 +455,16 @@ export async function markNotificationReadDoc(
   notificationId: string,
   read: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/notifications/${notificationId}`;
-  try {
-    await updateDoc(doc(db, `users/${userId}/notifications`, notificationId), {
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('notifications')
+    .update({
       read,
-      readAt: read ? new Date().toISOString() : null,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+      read_at: read ? new Date().toISOString() : null,
+    })
+    .eq('id', notificationId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.UPDATE, `notifications/${notificationId}`);
 }
 
 export async function markAllNotificationsReadDocs(
@@ -473,31 +472,27 @@ export async function markAllNotificationsReadDocs(
   notificationIds: string[],
 ): Promise<void> {
   if (notificationIds.length === 0) return;
-  const path = `users/${userId}/notifications`;
-  const nowIso = new Date().toISOString();
-  try {
-    const batch = writeBatch(db);
-    for (const id of notificationIds.slice(0, 200)) {
-      batch.update(doc(db, path, id), {
-        read: true,
-        readAt: nowIso,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('notifications')
+    .update({
+      read: true,
+      read_at: new Date().toISOString(),
+    })
+    .eq('owner_id', userId)
+    .in('id', notificationIds.slice(0, 200));
+  if (error) handleSupabaseError(error, OperationType.UPDATE, 'notifications');
 }
 
 export async function deleteNotificationDoc(
   userId: string,
   notificationId: string,
 ): Promise<void> {
-  const path = `users/${userId}/notifications/${notificationId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/notifications`, notificationId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('notifications')
+    .delete()
+    .eq('id', notificationId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `notifications/${notificationId}`);
 }

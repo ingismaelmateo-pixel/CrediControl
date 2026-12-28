@@ -334,7 +334,7 @@ export function UserAccessModals({ mode, onClose, initialUserId }: UserAccessMod
                   <div className="flex items-start gap-3">
                     <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#1D63DC]" />
                     <div className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-                      Se enviará un enlace oficial de Firebase Authentication a{' '}
+                      Se enviará un enlace oficial de Supabase Auth a{' '}
                       <strong className="text-[#0B2247] dark:text-white">
                         {selectedUser.email}
                       </strong>{' '}

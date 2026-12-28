@@ -46,7 +46,7 @@ function GoogleBrandIcon() {
 }
 
 export function LoginPage() {
-  const { signInWithEmail, signInWithGoogle } = useAuth();
+  const { signInWithEmail, signInWithGoogle, isSupabaseConfigured } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = sanitizePostLoginRedirect(
@@ -66,7 +66,7 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
-  const isBusy = submitting || googleSubmitting;
+  const isBusy = submitting || googleSubmitting || !isSupabaseConfigured;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,7 +148,8 @@ export function LoginPage() {
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                 <div className="space-y-1.5">
                   <p>{formError}</p>
-                  {formErrorCode === 'auth/operation-not-allowed' && (
+                  {(formErrorCode === 'provider_disabled' ||
+                    formErrorCode === 'email_provider_disabled') && (
                     <button
                       type="button"
                       onClick={() => void handleGoogle()}

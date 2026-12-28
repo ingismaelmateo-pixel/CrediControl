@@ -130,32 +130,51 @@ export function writeRememberedEmail(email: string, remember: boolean): void {
   }
 }
 
-export function mapFirebaseAuthError(code: string): string {
-  switch (code) {
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Correo electrónico o contraseña incorrectos.';
-    case 'auth/email-already-in-use':
-      return 'Ya existe una cuenta registrada con este correo electrónico.';
-    case 'auth/account-exists-with-different-credential':
-      return 'Este correo ya está vinculado a otro método de acceso. Intenta ingresar con Google.';
-    case 'auth/weak-password':
-      return 'La contraseña es demasiado débil. Usa al menos 8 caracteres con letras y números.';
-    case 'auth/invalid-email':
-      return 'El formato del correo electrónico no es válido.';
-    case 'auth/too-many-requests':
-      return 'Demasiados intentos fallidos. Espera unos minutos e intenta nuevamente.';
-    case 'auth/operation-not-allowed':
-      return 'El acceso con correo y contraseña aún no está habilitado en Firebase Authentication. Actívalo en la consola de Firebase o ingresa con Google.';
-    case 'auth/popup-blocked':
-      return 'El navegador bloqueó la ventana de Google. Permite las ventanas emergentes e intenta de nuevo.';
-    case 'auth/network-request-failed':
-      return 'Error de red. Verifica tu conexión a internet.';
-    case 'auth/popup-closed-by-user':
-    case 'auth/cancelled-popup-request':
-      return '';
-    default:
-      return 'No se pudo completar la operación de autenticación. Intenta nuevamente.';
+export function mapSupabaseAuthError(errorOrCode: unknown): string {
+  if (!errorOrCode) return '';
+  const raw =
+    typeof errorOrCode === 'string'
+      ? errorOrCode
+      : typeof errorOrCode === 'object' && 'message' in errorOrCode
+        ? String((errorOrCode as { message?: unknown }).message ?? '')
+        : '';
+  const code =
+    typeof errorOrCode === 'object' && errorOrCode !== null && 'code' in errorOrCode
+      ? String((errorOrCode as { code?: unknown }).code ?? '')
+      : '';
+  const text = `${code} ${raw}`.toLowerCase();
+
+  if (text.includes('invalid login credentials') || text.includes('invalid_credentials')) {
+    return 'Correo electrónico o contraseña incorrectos.';
   }
+  if (text.includes('email not confirmed') || text.includes('email_not_confirmed')) {
+    return 'Debes confirmar tu correo electrónico antes de iniciar sesión. Revisa tu bandeja de entrada o spam.';
+  }
+  if (
+    text.includes('user already registered') ||
+    text.includes('already been registered') ||
+    text.includes('email_exists') ||
+    text.includes('user_already_exists')
+  ) {
+    return 'Ya existe una cuenta registrada con este correo electrónico.';
+  }
+  if (text.includes('password should be at least') || text.includes('weak_password')) {
+    return 'La contraseña es demasiado débil. Usa al menos 8 caracteres con letras y números.';
+  }
+  if (text.includes('invalid email') || text.includes('unable to validate email')) {
+    return 'El formato del correo electrónico no es válido.';
+  }
+  if (text.includes('rate limit') || text.includes('too many requests') || text.includes('over_request_rate_limit')) {
+    return 'Demasiados intentos seguidos. Espera unos minutos e intenta nuevamente.';
+  }
+  if (text.includes('provider is not enabled') || text.includes('unsupported provider')) {
+    return 'Este método de acceso aún no está habilitado en tu proyecto de Supabase Auth.';
+  }
+  if (text.includes('failed to fetch') || text.includes('network')) {
+    return 'Error de red. Verifica tu conexión a internet y la URL de Supabase.';
+  }
+  if (text.includes('vite_supabase_url') || text.includes('faltan configurar') || text.includes('falta configurar')) {
+    return 'Falta configurar VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY en el entorno.';
+  }
+  return 'No se pudo completar la operación de autenticación. Intenta nuevamente.';
 }

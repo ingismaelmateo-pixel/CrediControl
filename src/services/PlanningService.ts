@@ -1,16 +1,12 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  runTransaction,
-  serverTimestamp,
-  where,
+  assertSupabaseConfigured,
+  handleSupabaseError,
+  isSupabaseConfigured,
+  isUniqueViolation,
+  OperationType,
+  supabase,
   type Unsubscribe,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+} from '../lib/supabase';
 import type { Currency } from '../types/finance';
 import {
   INCOME_CATEGORIES,
@@ -54,20 +50,23 @@ export interface SaveReserveInput {
   notes: string;
 }
 
-export function mapFirestoreIncomeToModel(
+export function mapIncomeRowToModel(
   id: string,
   data: Record<string, unknown>,
 ): IncomeRecord {
-  const isMinor = data.amountUnit === 'minor';
-  const rawAmt = Number(data.amount ?? 0);
-  const amountMinor = isMinor ? Math.round(rawAmt) : toMinorUnits(rawAmt);
+  const amountMinor =
+    data.amount_minor !== undefined
+      ? Math.round(Number(data.amount_minor ?? 0))
+      : data.amountUnit === 'minor'
+        ? Math.round(Number(data.amount ?? 0))
+        : toMinorUnits(Number(data.amount ?? 0));
   const rawCat = String(data.category ?? 'Otros');
   const rawFreq = String(data.frequency ?? 'Único');
   const rawStatus = String(data.status ?? 'Pendiente');
 
   return {
     id,
-    ownerId: String(data.ownerId ?? ''),
+    ownerId: String(data.owner_id ?? data.ownerId ?? ''),
     name: String(data.name ?? ''),
     category: INCOME_CATEGORIES.includes(rawCat as IncomeCategory)
       ? (rawCat as IncomeCategory)
@@ -75,7 +74,7 @@ export function mapFirestoreIncomeToModel(
     amountMinor,
     currency: data.currency === 'USD' ? 'USD' : 'DOP',
     date: String(data.date ?? ''),
-    billingPeriod: String(data.billingPeriod ?? String(data.date ?? '').slice(0, 7)),
+    billingPeriod: String(data.billing_period ?? data.billingPeriod ?? String(data.date ?? '').slice(0, 7)),
     frequency: INCOME_FREQUENCIES.includes(rawFreq as IncomeFrequency)
       ? (rawFreq as IncomeFrequency)
       : 'Único',
@@ -84,50 +83,73 @@ export function mapFirestoreIncomeToModel(
       ? (rawStatus as IncomeStatus)
       : 'Pendiente',
     reconciled: Boolean(data.reconciled),
-    idempotencyKey: String(data.idempotencyKey ?? id),
+    idempotencyKey: String(data.idempotency_key ?? data.idempotencyKey ?? id),
     amountUnit: 'minor',
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
+    createdAt: data.created_at ?? data.createdAt,
+    updatedAt: data.updated_at ?? data.updatedAt,
   };
 }
 
-export function mapFirestoreReserveToModel(
+export const mapFirestoreIncomeToModel = mapIncomeRowToModel;
+
+export function mapReserveRowToModel(
   id: string,
   data: Record<string, unknown>,
 ): ReserveRecord {
-  const isMinor = data.amountUnit === 'minor';
-  const rawTarget = Number(data.targetAmount ?? 0);
-  const rawAcc = Number(data.accumulatedAmount ?? 0);
+  const targetAmountMinor =
+    data.target_amount_minor !== undefined
+      ? Math.round(Number(data.target_amount_minor ?? 0))
+      : data.amountUnit === 'minor'
+        ? Math.round(Number(data.targetAmount ?? 0))
+        : toMinorUnits(Number(data.targetAmount ?? 0));
+  const accumulatedAmountMinor =
+    data.accumulated_amount_minor !== undefined
+      ? Math.round(Number(data.accumulated_amount_minor ?? 0))
+      : data.amountUnit === 'minor'
+        ? Math.round(Number(data.accumulatedAmount ?? 0))
+        : toMinorUnits(Number(data.accumulatedAmount ?? 0));
   const rawStatus = String(data.status ?? 'Activa');
 
   return {
     id,
-    ownerId: String(data.ownerId ?? ''),
+    ownerId: String(data.owner_id ?? data.ownerId ?? ''),
     name: String(data.name ?? ''),
-    cardId: String(data.cardId ?? ''),
-    targetAmountMinor: isMinor ? Math.round(rawTarget) : toMinorUnits(rawTarget),
-    accumulatedAmountMinor: isMinor ? Math.round(rawAcc) : toMinorUnits(rawAcc),
+    cardId: String(data.card_id ?? data.cardId ?? ''),
+    targetAmountMinor,
+    accumulatedAmountMinor,
     currency: data.currency === 'USD' ? 'USD' : 'DOP',
-    targetDate: String(data.targetDate ?? ''),
+    targetDate: String(data.target_date ?? data.targetDate ?? ''),
     status: RESERVE_STATUSES.includes(rawStatus as ReserveStatus)
       ? (rawStatus as ReserveStatus)
       : 'Activa',
     notes: String(data.notes ?? ''),
     amountUnit: 'minor',
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
+    createdAt: data.created_at ?? data.createdAt,
+    updatedAt: data.updated_at ?? data.updatedAt,
   };
 }
 
-function toTimestampMillis(ts: unknown): number {
-  if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
-    return (ts as { toMillis: () => number }).toMillis();
-  }
-  if (typeof ts === 'string') {
-    const ms = Date.parse(ts);
-    return Number.isNaN(ms) ? 0 : ms;
-  }
-  return 0;
+export const mapFirestoreReserveToModel = mapReserveRowToModel;
+
+function mapIncomeAuditRow(row: Record<string, unknown>): IncomeAuditEntry {
+  return {
+    id: String(row.id ?? ''),
+    ownerId: String(row.owner_id ?? ''),
+    entityId: String(row.income_id ?? ''),
+    action: (row.action as IncomeAuditEntry['action']) ?? 'updated',
+    reason: String(row.reason ?? ''),
+    previousStatus: row.previous_status ? (row.previous_status as IncomeStatus) : undefined,
+    newStatus: row.new_status ? (row.new_status as IncomeStatus) : undefined,
+    previousAmountMinor:
+      row.previous_amount_minor !== null && row.previous_amount_minor !== undefined
+        ? Math.round(Number(row.previous_amount_minor))
+        : undefined,
+    newAmountMinor:
+      row.new_amount_minor !== null && row.new_amount_minor !== undefined
+        ? Math.round(Number(row.new_amount_minor))
+        : undefined,
+    createdAt: row.created_at,
+  };
 }
 
 export function subscribeToIncomeAuditLog(
@@ -135,20 +157,49 @@ export function subscribeToIncomeAuditLog(
   incomeId: string,
   onData: (entries: IncomeAuditEntry[]) => void,
 ): Unsubscribe {
-  const path = `users/${userId}/incomes/${incomeId}/auditLog`;
-  return onSnapshot(
-    query(collection(db, path), where('ownerId', '==', userId), limit(50)),
-    (snap) => {
-      const items = snap.docs
-        .map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<IncomeAuditEntry, 'id'>),
-        }))
-        .sort((a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt));
-      onData(items);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, path),
-  );
+  if (!isSupabaseConfigured) {
+    onData([]);
+    return () => {};
+  }
+
+  let active = true;
+  const fetchLogs = async () => {
+    const { data, error } = await supabase
+      .from('income_audit_logs')
+      .select('*')
+      .eq('owner_id', userId)
+      .eq('income_id', incomeId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (!active) return;
+    if (error) {
+      handleSupabaseError(error, OperationType.LIST, `income_audit_logs/${incomeId}`);
+    }
+    onData((data ?? []).map((r) => mapIncomeAuditRow(r as Record<string, unknown>)));
+  };
+
+  void fetchLogs().catch(() => onData([]));
+
+  const channel = supabase
+    .channel(`inc_audit:${userId}:${incomeId}:${Date.now()}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'income_audit_logs',
+        filter: `owner_id=eq.${userId}`,
+      },
+      () => {
+        void fetchLogs().catch(() => {});
+      },
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export function subscribeToReserveMovements(
@@ -156,92 +207,116 @@ export function subscribeToReserveMovements(
   reserveId: string,
   onData: (entries: ReserveMovementRecord[]) => void,
 ): Unsubscribe {
-  const path = `users/${userId}/reserves/${reserveId}/movements`;
-  return onSnapshot(
-    query(collection(db, path), where('ownerId', '==', userId), limit(100)),
-    (snap) => {
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            id: d.id,
-            ownerId: String(data.ownerId ?? ''),
-            reserveId: String(data.reserveId ?? reserveId),
-            type: (data.type as ReserveMovementType) ?? 'contribution',
-            amountMinor: Math.round(Number(data.amount ?? 0)),
-            currency: data.currency === 'USD' ? 'USD' : 'DOP',
-            date: String(data.date ?? ''),
-            cardId: typeof data.cardId === 'string' ? data.cardId : undefined,
-            paymentId: typeof data.paymentId === 'string' ? data.paymentId : undefined,
-            idempotencyKey: String(data.idempotencyKey ?? d.id),
-            notes: String(data.notes ?? ''),
-            amountUnit: 'minor' as const,
-            createdAt: data.createdAt,
-          } satisfies ReserveMovementRecord;
-        })
-        .sort((a, b) => {
-          const dateCmp = b.date.localeCompare(a.date);
-          if (dateCmp !== 0) return dateCmp;
-          return toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt);
-        });
-      onData(items);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, path),
-  );
+  if (!isSupabaseConfigured) {
+    onData([]);
+    return () => {};
+  }
+
+  let active = true;
+  const fetchMovs = async () => {
+    const { data, error } = await supabase
+      .from('reserve_movements')
+      .select('*')
+      .eq('owner_id', userId)
+      .eq('reserve_id', reserveId)
+      .order('date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (!active) return;
+    if (error) {
+      handleSupabaseError(error, OperationType.LIST, `reserve_movements/${reserveId}`);
+    }
+    onData(
+      (data ?? []).map((d) => ({
+        id: String(d.id ?? ''),
+        ownerId: String(d.owner_id ?? ''),
+        reserveId: String(d.reserve_id ?? reserveId),
+        type: (d.type as ReserveMovementType) ?? 'contribution',
+        amountMinor: Math.round(Number(d.amount_minor ?? 0)),
+        currency: d.currency === 'USD' ? 'USD' : 'DOP',
+        date: String(d.date ?? ''),
+        cardId: typeof d.card_id === 'string' && d.card_id ? d.card_id : undefined,
+        paymentId: typeof d.payment_id === 'string' && d.payment_id ? d.payment_id : undefined,
+        idempotencyKey: String(d.idempotency_key ?? d.id),
+        notes: String(d.notes ?? ''),
+        amountUnit: 'minor' as const,
+        createdAt: d.created_at,
+      })),
+    );
+  };
+
+  void fetchMovs().catch(() => onData([]));
+
+  const channel = supabase
+    .channel(`res_mov:${userId}:${reserveId}:${Date.now()}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'reserve_movements',
+        filter: `owner_id=eq.${userId}`,
+      },
+      () => {
+        void fetchMovs().catch(() => {});
+      },
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
-// ---- Incomes (Atomic & Audited) ----
+// ---- Incomes ----
 
 export async function createIncomeIdempotent(
   userId: string,
   input: SaveIncomeInput,
 ): Promise<{ id: string; duplicate: boolean }> {
+  assertSupabaseConfigured();
   const docId = input.idempotencyKey.startsWith('inc_')
     ? input.idempotencyKey
     : `inc_${input.idempotencyKey}`;
-  const path = `users/${userId}/incomes/${docId}`;
-  const ref = doc(db, `users/${userId}/incomes`, docId);
-  const auditRef = doc(db, `users/${userId}/incomes/${docId}/auditLog`, `aud_${docId}_created`);
 
   try {
-    let duplicate = false;
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      if (snap.exists()) {
-        duplicate = true;
-        return;
-      }
-      trx.set(ref, {
-        ownerId: userId,
-        name: input.name.trim(),
-        category: input.category,
-        amount: Math.round(input.amountMinor),
-        amountUnit: 'minor',
-        currency: input.currency,
-        date: input.date,
-        billingPeriod: input.date.slice(0, 7),
-        frequency: input.frequency,
-        description: input.description.trim(),
-        status: input.status,
-        reconciled: Boolean(input.reconciled),
-        idempotencyKey: docId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(auditRef, {
-        ownerId: userId,
-        entityId: docId,
-        action: 'created',
-        reason: `Ingreso registrado (${input.category} · ${input.status})`,
-        newStatus: input.status,
-        newAmountMinor: Math.round(input.amountMinor),
-        createdAt: serverTimestamp(),
-      });
+    const { error } = await supabase.from('incomes').insert({
+      id: docId,
+      owner_id: userId,
+      name: input.name.trim(),
+      category: input.category,
+      amount_minor: Math.round(input.amountMinor),
+      currency: input.currency,
+      date: input.date,
+      billing_period: input.date.slice(0, 7),
+      frequency: input.frequency,
+      description: input.description.trim(),
+      status: input.status,
+      reconciled: Boolean(input.reconciled),
+      idempotency_key: docId,
     });
-    return { id: docId, duplicate };
+
+    if (error) {
+      if (isUniqueViolation(error)) {
+        return { id: docId, duplicate: true };
+      }
+      throw error;
+    }
+
+    await supabase.from('income_audit_logs').insert({
+      id: `aud_${docId}_created`,
+      owner_id: userId,
+      income_id: docId,
+      action: 'created',
+      reason: `Ingreso registrado (${input.category} · ${input.status})`,
+      new_status: input.status,
+      new_amount_minor: Math.round(input.amountMinor),
+    });
+
+    return { id: docId, duplicate: false };
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.CREATE, `incomes/${docId}`);
   }
 }
 
@@ -251,9 +326,7 @@ export async function updateIncomeAudited(
   patch: Omit<SaveIncomeInput, 'idempotencyKey'>,
   reason: string,
 ): Promise<void> {
-  const path = `users/${userId}/incomes/${existing.id}`;
-  const ref = doc(db, `users/${userId}/incomes`, existing.id);
-  const auditRef = doc(db, `users/${userId}/incomes/${existing.id}/auditLog`, generateSafeId('aud'));
+  assertSupabaseConfigured();
   const action =
     patch.reconciled && !existing.reconciled
       ? 'reconciled'
@@ -262,37 +335,37 @@ export async function updateIncomeAudited(
         : 'updated';
 
   try {
-    await runTransaction(db, async (trx) => {
-      const snap = await trx.get(ref);
-      if (!snap.exists()) throw new Error('Ingreso no encontrado.');
-      trx.update(ref, {
+    const { error } = await supabase
+      .from('incomes')
+      .update({
         name: patch.name.trim(),
         category: patch.category,
-        amount: Math.round(patch.amountMinor),
+        amount_minor: Math.round(patch.amountMinor),
         currency: patch.currency,
         date: patch.date,
-        billingPeriod: patch.date.slice(0, 7),
+        billing_period: patch.date.slice(0, 7),
         frequency: patch.frequency,
         description: patch.description.trim(),
         status: patch.status,
         reconciled: Boolean(patch.reconciled ?? existing.reconciled),
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(auditRef, {
-        ownerId: userId,
-        entityId: existing.id,
-        action,
-        reason: reason.trim().slice(0, 240),
-        previousStatus: existing.status,
-        newStatus: patch.status,
-        previousAmountMinor: existing.amountMinor,
-        newAmountMinor: Math.round(patch.amountMinor),
-        createdAt: serverTimestamp(),
-      });
+      })
+      .eq('id', existing.id)
+      .eq('owner_id', userId);
+    if (error) throw error;
+
+    await supabase.from('income_audit_logs').insert({
+      id: generateSafeId('aud'),
+      owner_id: userId,
+      income_id: existing.id,
+      action,
+      reason: reason.trim().slice(0, 240),
+      previous_status: existing.status,
+      new_status: patch.status,
+      previous_amount_minor: existing.amountMinor,
+      new_amount_minor: Math.round(patch.amountMinor),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.UPDATE, `incomes/${existing.id}`);
   }
 }
 
@@ -303,63 +376,62 @@ export async function deleteIncomeIfUnreconciled(
   if (income.reconciled) {
     throw new Error('No se puede eliminar un ingreso que ya ha sido conciliado.');
   }
-  const path = `users/${userId}/incomes/${income.id}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/incomes`, income.id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-    throw err;
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('incomes')
+    .delete()
+    .eq('id', income.id)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `incomes/${income.id}`);
 }
 
-// ---- Reserves (Atomic Contributions, Withdrawals, and Card Payment Utilization) ----
+// ---- Reserves ----
 
 export async function createOrUpdateReserveDoc(
   userId: string,
   input: SaveReserveInput,
   isUpdate: boolean,
 ): Promise<string> {
+  assertSupabaseConfigured();
   const docId = input.id || generateSafeId('res');
-  const path = `users/${userId}/reserves/${docId}`;
-  const ref = doc(db, `users/${userId}/reserves`, docId);
 
   try {
-    await runTransaction(db, async (trx) => {
-      if (isUpdate) {
-        const snap = await trx.get(ref);
-        if (!snap.exists()) throw new Error('Reserva no encontrada.');
-        const current = snap.data() as Record<string, unknown>;
-        trx.update(ref, {
+    if (isUpdate) {
+      const { error } = await supabase
+        .from('reserves')
+        .update({
           name: input.name.trim(),
-          cardId: input.cardId,
-          targetAmount: Math.round(input.targetAmountMinor),
-          accumulatedAmount: Math.round(Number(current.accumulatedAmount ?? 0)),
-          targetDate: input.targetDate,
+          card_id: input.cardId,
+          target_amount_minor: Math.round(input.targetAmountMinor),
+          target_date: input.targetDate,
           status: input.status,
           notes: input.notes.trim(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        trx.set(ref, {
-          ownerId: userId,
-          name: input.name.trim(),
-          cardId: input.cardId,
-          targetAmount: Math.round(input.targetAmountMinor),
-          accumulatedAmount: 0,
-          amountUnit: 'minor',
-          currency: input.currency,
-          targetDate: input.targetDate,
-          status: input.status,
-          notes: input.notes.trim(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
+        })
+        .eq('id', docId)
+        .eq('owner_id', userId);
+      if (error) throw error;
+    } else {
+      const { error } = await supabase.from('reserves').insert({
+        id: docId,
+        owner_id: userId,
+        name: input.name.trim(),
+        card_id: input.cardId,
+        target_amount_minor: Math.round(input.targetAmountMinor),
+        accumulated_amount_minor: 0,
+        currency: input.currency,
+        target_date: input.targetDate,
+        status: input.status,
+        notes: input.notes.trim(),
+      });
+      if (error) throw error;
+    }
     return docId;
   } catch (err) {
-    handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
-    throw err;
+    handleSupabaseError(
+      err,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `reserves/${docId}`,
+    );
   }
 }
 
@@ -370,18 +442,15 @@ export async function deleteReserveIfEmpty(
   if (reserve.accumulatedAmountMinor > 0) {
     throw new Error('Retira o utiliza los fondos acumulados antes de eliminar esta reserva.');
   }
-  const path = `users/${userId}/reserves/${reserve.id}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/reserves`, reserve.id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-    throw err;
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('reserves')
+    .delete()
+    .eq('id', reserve.id)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `reserves/${reserve.id}`);
 }
 
-/**
- * Atomically contributes or withdraws funds on a reserve and appends an immutable movement entry.
- */
 export async function recordReserveCashflowAtomic(
   userId: string,
   reserveId: string,
@@ -391,70 +460,74 @@ export async function recordReserveCashflowAtomic(
   notes: string,
   idempotencyKey: string,
 ): Promise<{ duplicate: boolean }> {
+  assertSupabaseConfigured();
   const movId = idempotencyKey.startsWith('rmov_') ? idempotencyKey : `rmov_${idempotencyKey}`;
-  const path = `users/${userId}/reserves/${reserveId}/movements/${movId}`;
-  const reserveRef = doc(db, `users/${userId}/reserves`, reserveId);
-  const movRef = doc(db, `users/${userId}/reserves/${reserveId}/movements`, movId);
 
   try {
-    let duplicate = false;
-    await runTransaction(db, async (trx) => {
-      const [resSnap, movSnap] = await Promise.all([trx.get(reserveRef), trx.get(movRef)]);
-      if (movSnap.exists()) {
-        duplicate = true;
-        return;
-      }
-      if (!resSnap.exists()) throw new Error('Reserva no encontrada.');
-      const resData = resSnap.data() as Record<string, unknown>;
-      const currentAcc = Math.round(Number(resData.accumulatedAmount ?? 0));
-      const targetAmt = Math.round(Number(resData.targetAmount ?? 0));
-      const delta = Math.round(amountMinor);
+    const { data: existingMov } = await supabase
+      .from('reserve_movements')
+      .select('id')
+      .eq('owner_id', userId)
+      .eq('idempotency_key', movId)
+      .maybeSingle();
+    if (existingMov) return { duplicate: true };
 
-      if (type === 'withdrawal' && delta > currentAcc) {
-        throw new Error('El retiro supera el monto acumulado en la reserva.');
-      }
-      const nextAcc = type === 'contribution' ? currentAcc + delta : currentAcc - delta;
-      const nextStatus: ReserveStatus =
-        resData.status === 'Cerrada'
-          ? 'Cerrada'
-          : nextAcc >= targetAmt && targetAmt > 0
-            ? 'Completada'
-            : 'Activa';
+    const { data: resData, error: resErr } = await supabase
+      .from('reserves')
+      .select('*')
+      .eq('id', reserveId)
+      .eq('owner_id', userId)
+      .single();
+    if (resErr || !resData) throw new Error('Reserva no encontrada.');
 
-      trx.update(reserveRef, {
-        accumulatedAmount: nextAcc,
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(movRef, {
-        ownerId: userId,
-        reserveId,
-        type,
-        amount: delta,
-        amountUnit: 'minor',
-        currency: resData.currency === 'USD' ? 'USD' : 'DOP',
-        date,
-        cardId: String(resData.cardId ?? ''),
-        idempotencyKey: movId,
-        notes: notes.trim(),
-        createdAt: serverTimestamp(),
-      });
+    const currentAcc = Math.round(Number(resData.accumulated_amount_minor ?? 0));
+    const targetAmt = Math.round(Number(resData.target_amount_minor ?? 0));
+    const delta = Math.round(amountMinor);
+
+    if (type === 'withdrawal' && delta > currentAcc) {
+      throw new Error('El retiro supera el monto acumulado en la reserva.');
+    }
+    const nextAcc = type === 'contribution' ? currentAcc + delta : currentAcc - delta;
+    const nextStatus: ReserveStatus =
+      resData.status === 'Cerrada'
+        ? 'Cerrada'
+        : nextAcc >= targetAmt && targetAmt > 0
+          ? 'Completada'
+          : 'Activa';
+
+    const { error: movErr } = await supabase.from('reserve_movements').insert({
+      id: movId,
+      owner_id: userId,
+      reserve_id: reserveId,
+      type,
+      amount_minor: delta,
+      currency: resData.currency === 'USD' ? 'USD' : 'DOP',
+      date,
+      card_id: String(resData.card_id ?? ''),
+      idempotency_key: movId,
+      notes: notes.trim(),
     });
-    return { duplicate };
+    if (movErr) {
+      if (isUniqueViolation(movErr)) return { duplicate: true };
+      throw movErr;
+    }
+
+    const { error: updErr } = await supabase
+      .from('reserves')
+      .update({
+        accumulated_amount_minor: nextAcc,
+        status: nextStatus,
+      })
+      .eq('id', reserveId)
+      .eq('owner_id', userId);
+    if (updErr) throw updErr;
+
+    return { duplicate: false };
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.UPDATE, `reserves/${reserveId}`);
   }
 }
 
-/**
- * Atomically utilizes a reserve to pay a credit card:
- *   1. Checks deterministic payment doc ID (`pay_${idempotencyKey}`) so retries NEVER double-pay.
- *   2. Verifies reserve has sufficient accumulated funds.
- *   3. Decrements `reserve.accumulatedAmount`.
- *   4. Appends immutable `utilization` record in `reserves/{id}/movements/{movId}` linking `paymentId`.
- *   5. Creates posted payment in `users/{uid}/payments/{payId}` reducing card debt cleanly.
- */
 export async function utilizeReserveForCardPaymentAtomic(
   userId: string,
   params: {
@@ -468,91 +541,104 @@ export async function utilizeReserveForCardPaymentAtomic(
     idempotencyKey: string;
   },
 ): Promise<{ duplicate: boolean; paymentId: string }> {
+  assertSupabaseConfigured();
   const payId = params.idempotencyKey.startsWith('pay_')
     ? params.idempotencyKey
     : `pay_${params.idempotencyKey}`;
   const movId = `rmov_${payId}`;
-  const path = `users/${userId}/reserves/${params.reserveId}`;
-  const reserveRef = doc(db, `users/${userId}/reserves`, params.reserveId);
-  const movRef = doc(db, `users/${userId}/reserves/${params.reserveId}/movements`, movId);
-  const paymentRef = doc(db, `users/${userId}/payments`, payId);
-  const cardRef = doc(db, `users/${userId}/cards`, params.cardId);
 
   try {
-    let duplicate = false;
-    await runTransaction(db, async (trx) => {
-      const [resSnap, paySnap, cardSnap] = await Promise.all([
-        trx.get(reserveRef),
-        trx.get(paymentRef),
-        trx.get(cardRef),
-      ]);
-      if (paySnap.exists()) {
-        duplicate = true;
-        return;
-      }
-      if (!resSnap.exists()) throw new Error('Reserva no encontrada.');
-      if (!cardSnap.exists()) throw new Error('Tarjeta destino no encontrada.');
+    const [{ data: existingPay }, { data: resData }, { data: cardData }] = await Promise.all([
+      supabase
+        .from('payments')
+        .select('id')
+        .eq('owner_id', userId)
+        .eq('idempotency_key', payId)
+        .maybeSingle(),
+      supabase
+        .from('reserves')
+        .select('*')
+        .eq('id', params.reserveId)
+        .eq('owner_id', userId)
+        .maybeSingle(),
+      supabase
+        .from('cards')
+        .select('id, currency')
+        .eq('id', params.cardId)
+        .eq('owner_id', userId)
+        .maybeSingle(),
+    ]);
 
-      const resData = resSnap.data() as Record<string, unknown>;
-      const cardData = cardSnap.data() as Record<string, unknown>;
-      const resCurrency: Currency = resData.currency === 'USD' ? 'USD' : 'DOP';
-      const cardCurrency: Currency = cardData.currency === 'USD' ? 'USD' : 'DOP';
-      if (resCurrency !== cardCurrency) {
-        throw new Error('La moneda de la reserva debe coincidir con la moneda de la tarjeta.');
-      }
+    if (existingPay) return { duplicate: true, paymentId: payId };
+    if (!resData) throw new Error('Reserva no encontrada.');
+    if (!cardData) throw new Error('Tarjeta destino no encontrada.');
 
-      const currentAcc = Math.round(Number(resData.accumulatedAmount ?? 0));
-      const delta = Math.round(params.amountMinor);
-      if (delta <= 0 || delta > currentAcc) {
-        throw new Error('Fondos insuficientes en la reserva para realizar este pago.');
-      }
+    const resCurrency: Currency = resData.currency === 'USD' ? 'USD' : 'DOP';
+    const cardCurrency: Currency = cardData.currency === 'USD' ? 'USD' : 'DOP';
+    if (resCurrency !== cardCurrency) {
+      throw new Error('La moneda de la reserva debe coincidir con la moneda de la tarjeta.');
+    }
 
-      const billingPeriod = computeBillingPeriod(params.date, params.cardCutoffDay);
-      const nextAcc = currentAcc - delta;
-      const targetAmt = Math.round(Number(resData.targetAmount ?? 0));
-      const nextStatus: ReserveStatus =
-        nextAcc >= targetAmt && targetAmt > 0 ? 'Completada' : 'Activa';
+    const currentAcc = Math.round(Number(resData.accumulated_amount_minor ?? 0));
+    const delta = Math.round(params.amountMinor);
+    if (delta <= 0 || delta > currentAcc) {
+      throw new Error('Fondos insuficientes en la reserva para realizar este pago.');
+    }
 
-      trx.update(reserveRef, {
-        accumulatedAmount: nextAcc,
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
-      trx.set(movRef, {
-        ownerId: userId,
-        reserveId: params.reserveId,
-        type: 'utilization',
-        amount: delta,
-        amountUnit: 'minor',
-        currency: resCurrency,
-        date: params.date,
-        cardId: params.cardId,
-        paymentId: payId,
-        idempotencyKey: movId,
-        notes: params.notes.trim() || `Pago aplicado a tarjeta desde reserva "${String(resData.name ?? '')}"`,
-        createdAt: serverTimestamp(),
-      });
-      trx.set(paymentRef, {
-        ownerId: userId,
-        cardId: params.cardId,
-        date: params.date,
-        billingPeriod,
-        amount: delta,
-        amountUnit: 'minor',
-        currency: resCurrency,
-        method: 'Reserva financiera',
-        sourceAccount: `Reserva: ${String(resData.name ?? 'Fondo')}`.slice(0, 80),
-        reference: (params.reference.trim() || `RES-${payId.slice(-6).toUpperCase()}`).slice(0, 80),
-        status: 'Contabilizado',
-        idempotencyKey: payId,
-        notes: params.notes.trim() || `Utilización de reserva "${String(resData.name ?? '')}"`,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    const billingPeriod = computeBillingPeriod(params.date, params.cardCutoffDay);
+    const nextAcc = currentAcc - delta;
+    const targetAmt = Math.round(Number(resData.target_amount_minor ?? 0));
+    const nextStatus: ReserveStatus =
+      nextAcc >= targetAmt && targetAmt > 0 ? 'Completada' : 'Activa';
+
+    const { error: payErr } = await supabase.from('payments').insert({
+      id: payId,
+      owner_id: userId,
+      card_id: params.cardId,
+      date: params.date,
+      billing_period: billingPeriod,
+      amount_minor: delta,
+      currency: resCurrency,
+      method: 'Reserva financiera',
+      source_account: `Reserva: ${String(resData.name ?? 'Fondo')}`.slice(0, 80),
+      reference: (params.reference.trim() || `RES-${payId.slice(-6).toUpperCase()}`).slice(0, 80),
+      status: 'Contabilizado',
+      idempotency_key: payId,
+      notes: params.notes.trim() || `Utilización de reserva "${String(resData.name ?? '')}"`,
     });
-    return { duplicate, paymentId: payId };
+    if (payErr) {
+      if (isUniqueViolation(payErr)) return { duplicate: true, paymentId: payId };
+      throw payErr;
+    }
+
+    await Promise.all([
+      supabase.from('reserve_movements').insert({
+        id: movId,
+        owner_id: userId,
+        reserve_id: params.reserveId,
+        type: 'utilization',
+        amount_minor: delta,
+        currency: resCurrency,
+        date: params.date,
+        card_id: params.cardId,
+        payment_id: payId,
+        idempotency_key: movId,
+        notes:
+          params.notes.trim() ||
+          `Pago aplicado a tarjeta desde reserva "${String(resData.name ?? '')}"`,
+      }),
+      supabase
+        .from('reserves')
+        .update({
+          accumulated_amount_minor: nextAcc,
+          status: nextStatus,
+        })
+        .eq('id', params.reserveId)
+        .eq('owner_id', userId),
+    ]);
+
+    return { duplicate: false, paymentId: payId };
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-    throw err;
+    handleSupabaseError(err, OperationType.WRITE, `reserves/${params.reserveId}`);
   }
 }

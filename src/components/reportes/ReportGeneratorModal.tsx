@@ -9,7 +9,6 @@ import {
   Printer,
   RotateCcw,
 } from 'lucide-react';
-import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import {
   Bar,
@@ -57,6 +56,7 @@ import {
   fetchPaginatedTransactions,
   fetchServerReportAggregates,
   REPORT_PAGE_SIZE,
+  type ReportCursor,
   type ServerCurrencyAggregateResult,
 } from '../../services/ReportsService';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
@@ -119,8 +119,8 @@ export function ReportGeneratorModal({ launch, onOpenChange }: ReportGeneratorMo
   }));
 
   const [pageIndex, setPageIndex] = useState(0);
-  const [txCursors, setTxCursors] = useState<(QueryDocumentSnapshot | null)[]>([null]);
-  const [payCursors, setPayCursors] = useState<(QueryDocumentSnapshot | null)[]>([null]);
+  const [txCursors, setTxCursors] = useState<(ReportCursor | null)[]>([null]);
+  const [payCursors, setPayCursors] = useState<(ReportCursor | null)[]>([null]);
   const [firestoreTxPage, setFirestoreTxPage] = useState<LedgerTransaction[] | null>(null);
   const [firestorePayPage, setFirestorePayPage] = useState<LedgerPayment[] | null>(null);
   const [firestoreHasMore, setFirestoreHasMore] = useState(false);
@@ -260,8 +260,8 @@ export function ReportGeneratorModal({ launch, onOpenChange }: ReportGeneratorMo
 
       if (cancelled) return;
 
-      const txOk = txRes && txRes.source === 'firestore-paginated';
-      const payOk = payRes && payRes.source === 'firestore-paginated';
+      const txOk = txRes && txRes.source === 'supabase-paginated';
+      const payOk = payRes && payRes.source === 'supabase-paginated';
 
       setFirestoreTxPage(txOk ? txRes.items : null);
       setFirestorePayPage(payOk ? payRes.items : null);
@@ -350,7 +350,7 @@ export function ReportGeneratorModal({ launch, onOpenChange }: ReportGeneratorMo
       totalMovementsCount: canUseServer
         ? serverAggregates.chargesCount + serverAggregates.creditsCount + serverAggregates.paymentsCount
         : filteredTransactions.length + filteredPayments.length,
-      sourceLabel: canUseServer ? 'Agregación Firestore' : 'Cálculo exacto del libro',
+      sourceLabel: canUseServer ? 'Agregación Supabase' : 'Cálculo exacto del libro',
     };
   }, [
     filteredIncomes,

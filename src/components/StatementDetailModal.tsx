@@ -271,8 +271,8 @@ export function StatementDetailModal({
       await attachStatementFile(statement, file);
       toast.success(
         isDemoMode
-          ? 'PDF cargado como vista previa local (sesión demo).'
-          : 'PDF adjuntado de forma privada en Firebase Storage.',
+          ? 'PDF cargado como vista previa local.'
+          : 'PDF adjuntado de forma privada en Supabase Storage.',
       );
     } catch (uploadErr) {
       toast.error(uploadErr instanceof Error ? uploadErr.message : 'No se pudo subir el PDF.');

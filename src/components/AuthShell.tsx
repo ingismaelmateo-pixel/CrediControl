@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
+  AlertTriangle,
   CalendarClock,
   CheckCircle2,
   CreditCard,
@@ -9,6 +10,7 @@ import {
   ShieldCheck,
   Sun,
 } from 'lucide-react';
+import { isSupabaseConfigured } from '../lib/supabase';
 import {
   applyDocumentTheme,
   loadLocalUiSettings,
@@ -313,11 +315,11 @@ export function AuthShell({ title, subtitle, activeMode, children }: AuthShellPr
                     <Lock className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
                     <div>
                       <dt className="font-semibold text-white">
-                        Aislamiento estricto por usuario en Firestore
+                        Aislamiento estricto por usuario en Supabase
                       </dt>
                       <dd className="mt-0.5 text-slate-300">
-                        Reglas de seguridad verificadas por UID para que cada cuenta acceda
-                        únicamente a sus datos.
+                        Políticas Row Level Security (RLS) en PostgreSQL para que cada cuenta
+                        acceda únicamente a sus datos.
                       </dd>
                     </div>
                   </div>
@@ -341,7 +343,7 @@ export function AuthShell({ title, subtitle, activeMode, children }: AuthShellPr
         <div className="flex items-center justify-between gap-4 border-t border-white/10 pt-5 text-xs text-slate-300/90">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            <span>Multi-moneda DOP / USD · Sincronizado con Firebase</span>
+            <span>Multi-moneda DOP / USD · Sincronizado con Supabase</span>
           </div>
           <span className="shrink-0 text-slate-400">Escritorio y móvil</span>
         </div>
@@ -413,7 +415,26 @@ export function AuthShell({ title, subtitle, activeMode, children }: AuthShellPr
             </h2>
             <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">{subtitle}</p>
 
-            <div className="mt-6">{children}</div>
+            <div className="mt-6">
+              {!isSupabaseConfigured && (
+                <div
+                  role="status"
+                  className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber-300/80 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-100"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-1 leading-relaxed">
+                    <p className="font-semibold">Falta conectar tu proyecto de Supabase</p>
+                    <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                      Configura las variables <code className="font-mono">VITE_SUPABASE_URL</code> y{' '}
+                      <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>, y ejecuta{' '}
+                      <code className="font-mono">supabase/schema.sql</code> en el SQL Editor de tu
+                      panel de Supabase.
+                    </p>
+                  </div>
+                </div>
+              )}
+              {children}
+            </div>
           </div>
 
           <div className="mt-4 flex justify-center lg:hidden">
@@ -422,7 +443,7 @@ export function AuthShell({ title, subtitle, activeMode, children }: AuthShellPr
         </div>
 
         <p className="text-center text-xs text-slate-500 dark:text-slate-400">
-          Acceso cifrado mediante Firebase Authentication y reglas privadas por usuario.
+          Acceso cifrado mediante Supabase Auth y políticas privadas RLS por usuario.
         </p>
       </main>
     </div>

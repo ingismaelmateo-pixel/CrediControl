@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  CheckCircle2,
   Eye,
   EyeOff,
   Loader2,
@@ -47,7 +48,7 @@ function GoogleBrandIcon() {
 }
 
 export function RegisterPage() {
-  const { registerWithEmail, signInWithGoogle } = useAuth();
+  const { registerWithEmail, signInWithGoogle, isSupabaseConfigured } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = sanitizePostLoginRedirect(
@@ -62,11 +63,12 @@ export function RegisterPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [errors, setErrors] = useState<AuthFieldErrors>({});
   const [formError, setFormError] = useState('');
+  const [confirmationSent, setConfirmationSent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
   const strength = useMemo(() => evaluatePasswordStrength(password), [password]);
-  const isBusy = submitting || googleSubmitting;
+  const isBusy = submitting || googleSubmitting || !isSupabaseConfigured;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,7 +81,11 @@ export function RegisterPage() {
     try {
       const res = await registerWithEmail(displayName, email, password);
       if (res.ok) {
-        navigate(redirectTo, { replace: true });
+        if (res.requiresEmailConfirmation) {
+          setConfirmationSent(true);
+        } else {
+          navigate(redirectTo, { replace: true });
+        }
       } else if (res.error) {
         setFormError(res.error);
       }
@@ -113,6 +119,30 @@ export function RegisterPage() {
       subtitle="Configura tu perfil privado para administrar tarjetas, consumos y metas financieras."
       activeMode="register"
     >
+      {confirmationSent ? (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-100">
+            <div className="flex items-center gap-2 font-semibold">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span>Confirma tu correo electrónico</span>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-emerald-800 dark:text-emerald-200">
+              Hemos enviado un enlace de verificación a <strong>{email.trim()}</strong>. Ábrelo para
+              activar tu cuenta e iniciar sesión.
+            </p>
+          </div>
+          <Button
+            asChild
+            variant="primary"
+            size="lg"
+            className="h-11 w-full bg-gradient-to-r from-[#1D63ED] to-[#2563EB] font-semibold text-white"
+          >
+            <Link to="/login" state={location.state}>
+              Ir a iniciar sesión
+            </Link>
+          </Button>
+        </div>
+      ) : (
       <div className="space-y-5">
         <Button
           type="button"
@@ -364,6 +394,7 @@ export function RegisterPage() {
           </Link>
         </p>
       </div>
+      )}
     </AuthShell>
   );
 }

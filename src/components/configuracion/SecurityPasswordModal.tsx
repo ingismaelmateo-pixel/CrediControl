@@ -59,7 +59,7 @@ export function SecurityPasswordModal({ open, onOpenChange }: SecurityPasswordMo
                 <div className="flex items-start gap-2.5">
                   <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#1D63DC]" />
                   <p className="text-xs leading-relaxed text-slate-600">
-                    Enviaremos un enlace seguro de Firebase Authentication a{' '}
+                    Enviaremos un enlace seguro de Supabase Auth a{' '}
                     <strong className="text-[#0F2749]">{user?.email}</strong> para actualizar tu contraseña sin exponer credenciales.
                   </p>
                 </div>

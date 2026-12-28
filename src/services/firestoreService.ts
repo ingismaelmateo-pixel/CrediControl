@@ -1,19 +1,11 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
+  assertSupabaseConfigured,
+  handleSupabaseError,
+  isSupabaseConfigured,
+  OperationType,
+  supabase,
   type Unsubscribe,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+} from '../lib/supabase';
 import type {
   BankStatement,
   CreditCard,
@@ -25,23 +17,21 @@ import type {
 import type { LedgerPayment, LedgerTransaction } from '../types/transaction';
 import type { IncomeRecord, ReserveRecord } from '../types/planning';
 import type { StatementRecord } from '../types/statement';
+import { fromMinorUnits } from '../utils/calculations';
 import {
-  buildCardFirestorePayload,
-  deleteCard as deleteCardService,
-  mapFirestoreCardToModel,
-  updateCard as updateCardService,
+  buildCardDbRow,
   createCard as createCardService,
+  deleteCard as deleteCardService,
+  mapCardRowToModel,
+  updateCard as updateCardService,
 } from './CardService';
+import { mapPaymentRowToModel, mapTransactionRowToModel } from './TransactionService';
 import {
-  mapFirestorePaymentToModel,
-  mapFirestoreTransactionToModel,
-} from './TransactionService';
-import {
-  mapFirestoreIncomeToModel,
-  mapFirestoreReserveToModel,
+  mapIncomeRowToModel,
+  mapReserveRowToModel,
   recordReserveCashflowAtomic,
 } from './PlanningService';
-import { mapFirestoreStatementToModel, saveStatementAtomic } from './StatementService';
+import { mapStatementRowToModel, saveStatementAtomic } from './StatementService';
 import type { CrediControlBackupPayloadV2 } from '../utils/backup';
 
 export interface UserCollectionSubscriptions {
@@ -58,125 +48,293 @@ export interface UserCollectionSubscriptions {
   onPreferences: (prefs: UserPreferences | null) => void;
 }
 
+function mapExpenseRow(row: Record<string, unknown>): Expense {
+  return {
+    id: String(row.id ?? ''),
+    ownerId: String(row.owner_id ?? ''),
+    cardId: String(row.card_id ?? ''),
+    date: String(row.date ?? ''),
+    billingPeriod: String(row.billing_period ?? ''),
+    merchant: String(row.merchant ?? ''),
+    description: String(row.description ?? ''),
+    category: (row.category as Expense['category']) ?? 'Otros',
+    amount: Number(row.amount ?? 0),
+    currency: row.currency === 'USD' ? 'USD' : 'DOP',
+    type: (row.type as Expense['type']) ?? 'Compra',
+    installments: Math.max(1, Math.round(Number(row.installments ?? 1))),
+    notes: String(row.notes ?? ''),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapBudgetRow(row: Record<string, unknown>): MonthlyBudget {
+  return {
+    id: String(row.id ?? ''),
+    ownerId: String(row.owner_id ?? ''),
+    category: (row.category as MonthlyBudget['category']) ?? 'Otros',
+    month: String(row.month ?? ''),
+    currency: row.currency === 'USD' ? 'USD' : 'DOP',
+    limitAmount: Number(row.limit_amount ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapPreferencesRow(row: Record<string, unknown>): UserPreferences {
+  const extra = (row.data && typeof row.data === 'object' ? row.data : {}) as Record<string, unknown>;
+  return {
+    id: 'preferences',
+    ownerId: String(row.owner_id ?? ''),
+    displayName: String(row.display_name ?? 'Usuario'),
+    primaryCurrency: row.primary_currency === 'USD' ? 'USD' : 'DOP',
+    alertDaysBeforeDue: Number(row.alert_days_before_due ?? 7),
+    lowAvailabilityThreshold: Number(row.low_availability_threshold ?? 25),
+    notifyBudget80: Boolean(row.notify_budget_80 ?? true),
+    notifyBudget100: Boolean(row.notify_budget_100 ?? true),
+    notifyDueDate: Boolean(row.notify_due_date ?? true),
+    alertDaysBeforeCutoff:
+      typeof extra.alertDaysBeforeCutoff === 'number' ? extra.alertDaysBeforeCutoff : undefined,
+    inAppNotificationsEnabled:
+      typeof extra.inAppNotificationsEnabled === 'boolean'
+        ? extra.inAppNotificationsEnabled
+        : undefined,
+    pushNotificationsEnabled:
+      typeof extra.pushNotificationsEnabled === 'boolean'
+        ? extra.pushNotificationsEnabled
+        : undefined,
+    allowedHoursStart:
+      typeof extra.allowedHoursStart === 'string' ? extra.allowedHoursStart : undefined,
+    allowedHoursEnd: typeof extra.allowedHoursEnd === 'string' ? extra.allowedHoursEnd : undefined,
+    notifyCutoffDate:
+      typeof extra.notifyCutoffDate === 'boolean' ? extra.notifyCutoffDate : undefined,
+    notifyUtilization50:
+      typeof extra.notifyUtilization50 === 'boolean' ? extra.notifyUtilization50 : undefined,
+    notifyUtilization80:
+      typeof extra.notifyUtilization80 === 'boolean' ? extra.notifyUtilization80 : undefined,
+    notifyLowAvailability:
+      typeof extra.notifyLowAvailability === 'boolean' ? extra.notifyLowAvailability : undefined,
+    notifyReserveIncomplete:
+      typeof extra.notifyReserveIncomplete === 'boolean' ? extra.notifyReserveIncomplete : undefined,
+    notifyPendingPayment:
+      typeof extra.notifyPendingPayment === 'boolean' ? extra.notifyPendingPayment : undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function ledgerPaymentToCompatRow(lp: LedgerPayment): Payment {
+  return {
+    id: lp.id,
+    ownerId: lp.ownerId,
+    cardId: lp.cardId,
+    date: lp.date,
+    billingPeriod: lp.billingPeriod,
+    amount: fromMinorUnits(lp.amountMinor),
+    currency: lp.currency,
+    method: lp.method,
+    reference: lp.reference,
+    notes: lp.notes,
+    createdAt: lp.createdAt,
+    updatedAt: lp.updatedAt,
+  };
+}
+
+function statementRecordToCompatRow(sr: StatementRecord): BankStatement {
+  return {
+    id: sr.id,
+    ownerId: sr.ownerId,
+    cardId: sr.cardId,
+    period: sr.period,
+    currency: sr.currency,
+    previousBalance: fromMinorUnits(sr.previousBalanceMinor),
+    bankBalanceAtCutoff: fromMinorUnits(sr.bankBalanceAtCutoffMinor),
+    minimumPayment: sr.minimumPaymentMinor !== null ? fromMinorUnits(sr.minimumPaymentMinor) : 0,
+    fullPaymentToAvoidInterest:
+      sr.fullPaymentToAvoidInterestMinor !== null
+        ? fromMinorUnits(sr.fullPaymentToAvoidInterestMinor)
+        : 0,
+    bankInterest: fromMinorUnits(sr.bankInterestMinor),
+    bankFees: fromMinorUnits(sr.bankFeesMinor),
+    bankCredits: fromMinorUnits(sr.bankCreditsMinor),
+    cutoffDate: sr.cutoffDate,
+    dueDate: sr.dueDate,
+    notes: sr.notes,
+    createdAt: sr.createdAt,
+    updatedAt: sr.updatedAt,
+  };
+}
+
 export function subscribeToUserData(
   userId: string,
   callbacks: UserCollectionSubscriptions,
 ): Unsubscribe {
-  const cardsPath = `users/${userId}/cards`;
-  const expensesPath = `users/${userId}/expenses`;
-  const transactionsPath = `users/${userId}/transactions`;
-  const paymentsPath = `users/${userId}/payments`;
-  const statementsPath = `users/${userId}/statements`;
-  const budgetsPath = `users/${userId}/budgets`;
-  const incomesPath = `users/${userId}/incomes`;
-  const reservesPath = `users/${userId}/reserves`;
-  const settingsPath = `users/${userId}/settings`;
+  if (!isSupabaseConfigured) {
+    callbacks.onCards([]);
+    callbacks.onExpenses([]);
+    callbacks.onTransactions([]);
+    callbacks.onPayments([]);
+    callbacks.onLedgerPayments([]);
+    callbacks.onStatements([]);
+    callbacks.onStatementRecords([]);
+    callbacks.onBudgets([]);
+    callbacks.onIncomes([]);
+    callbacks.onReserves([]);
+    callbacks.onPreferences(null);
+    return () => {};
+  }
 
-  const ownerConstraint = where('ownerId', '==', userId);
+  let active = true;
 
-  const unsubs: Unsubscribe[] = [
-    onSnapshot(
-      query(collection(db, cardsPath), ownerConstraint, limit(100)),
-      (snap) => {
-        callbacks.onCards(
-          snap.docs.map((d) => mapFirestoreCardToModel(d.id, d.data() as Record<string, unknown>)),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, cardsPath),
-    ),
-    onSnapshot(
-      query(collection(db, expensesPath), ownerConstraint, limit(500)),
-      (snap) => {
-        callbacks.onExpenses(
-          snap.docs.map((d) => ({ ...(d.data() as Omit<Expense, 'id'>), id: d.id })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, expensesPath),
-    ),
-    onSnapshot(
-      query(collection(db, transactionsPath), ownerConstraint, limit(500)),
-      (snap) => {
-        callbacks.onTransactions(
-          snap.docs.map((d) =>
-            mapFirestoreTransactionToModel(d.id, d.data() as Record<string, unknown>),
-          ),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, transactionsPath),
-    ),
-    onSnapshot(
-      query(collection(db, paymentsPath), ownerConstraint, limit(500)),
-      (snap) => {
-        const mappedLedger = snap.docs.map((d) =>
-          mapFirestorePaymentToModel(d.id, d.data() as Record<string, unknown>),
-        );
-        callbacks.onLedgerPayments(mappedLedger);
-        callbacks.onPayments(
-          snap.docs.map((d) => ({ ...(d.data() as Omit<Payment, 'id'>), id: d.id })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, paymentsPath),
-    ),
-    onSnapshot(
-      query(collection(db, statementsPath), ownerConstraint, limit(250)),
-      (snap) => {
-        callbacks.onStatementRecords(
-          snap.docs.map((d) =>
-            mapFirestoreStatementToModel(d.id, d.data() as Record<string, unknown>),
-          ),
-        );
-        callbacks.onStatements(
-          snap.docs.map((d) => ({ ...(d.data() as Omit<BankStatement, 'id'>), id: d.id })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, statementsPath),
-    ),
-    onSnapshot(
-      query(collection(db, budgetsPath), ownerConstraint, limit(200)),
-      (snap) => {
-        callbacks.onBudgets(
-          snap.docs.map((d) => ({ ...(d.data() as Omit<MonthlyBudget, 'id'>), id: d.id })),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, budgetsPath),
-    ),
-    onSnapshot(
-      query(collection(db, incomesPath), ownerConstraint, limit(300)),
-      (snap) => {
-        callbacks.onIncomes(
-          snap.docs.map((d) =>
-            mapFirestoreIncomeToModel(d.id, d.data() as Record<string, unknown>),
-          ),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, incomesPath),
-    ),
-    onSnapshot(
-      query(collection(db, reservesPath), ownerConstraint, limit(100)),
-      (snap) => {
-        callbacks.onReserves(
-          snap.docs.map((d) =>
-            mapFirestoreReserveToModel(d.id, d.data() as Record<string, unknown>),
-          ),
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, reservesPath),
-    ),
-    onSnapshot(
-      doc(db, settingsPath, 'preferences'),
-      (snap) => {
-        if (snap.exists()) {
-          callbacks.onPreferences({ ...(snap.data() as UserPreferences), id: snap.id });
-        } else {
-          callbacks.onPreferences(null);
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.GET, `${settingsPath}/preferences`),
-    ),
-  ];
+  const fetchCards = async () => {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'cards');
+    callbacks.onCards((data ?? []).map((r) => mapCardRowToModel(String(r.id), r as Record<string, unknown>)));
+  };
+
+  const fetchExpenses = async () => {
+    const { data, error } = await supabase
+      .from('expenses')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('date', { ascending: false })
+      .limit(500);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'expenses');
+    callbacks.onExpenses((data ?? []).map((r) => mapExpenseRow(r as Record<string, unknown>)));
+  };
+
+  const fetchTransactions = async () => {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('date', { ascending: false })
+      .limit(500);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'transactions');
+    callbacks.onTransactions(
+      (data ?? []).map((r) => mapTransactionRowToModel(String(r.id), r as Record<string, unknown>)),
+    );
+  };
+
+  const fetchPayments = async () => {
+    const { data, error } = await supabase
+      .from('payments')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('date', { ascending: false })
+      .limit(500);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'payments');
+    const mappedLedger = (data ?? []).map((r) =>
+      mapPaymentRowToModel(String(r.id), r as Record<string, unknown>),
+    );
+    callbacks.onLedgerPayments(mappedLedger);
+    callbacks.onPayments(mappedLedger.map(ledgerPaymentToCompatRow));
+  };
+
+  const fetchStatements = async () => {
+    const { data, error } = await supabase
+      .from('statement_records')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('period', { ascending: false })
+      .limit(250);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'statement_records');
+    const mapped = (data ?? []).map((r) =>
+      mapStatementRowToModel(String(r.id), r as Record<string, unknown>),
+    );
+    callbacks.onStatementRecords(mapped);
+    callbacks.onStatements(mapped.map(statementRecordToCompatRow));
+  };
+
+  const fetchBudgets = async () => {
+    const { data, error } = await supabase
+      .from('budgets')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('month', { ascending: false })
+      .limit(200);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'budgets');
+    callbacks.onBudgets((data ?? []).map((r) => mapBudgetRow(r as Record<string, unknown>)));
+  };
+
+  const fetchIncomes = async () => {
+    const { data, error } = await supabase
+      .from('incomes')
+      .select('*')
+      .eq('owner_id', userId)
+      .order('date', { ascending: false })
+      .limit(300);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'incomes');
+    callbacks.onIncomes(
+      (data ?? []).map((r) => mapIncomeRowToModel(String(r.id), r as Record<string, unknown>)),
+    );
+  };
+
+  const fetchReserves = async () => {
+    const { data, error } = await supabase
+      .from('reserves')
+      .select('*')
+      .eq('owner_id', userId)
+      .limit(100);
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.LIST, 'reserves');
+    callbacks.onReserves(
+      (data ?? []).map((r) => mapReserveRowToModel(String(r.id), r as Record<string, unknown>)),
+    );
+  };
+
+  const fetchPreferences = async () => {
+    const { data, error } = await supabase
+      .from('preferences')
+      .select('*')
+      .eq('owner_id', userId)
+      .maybeSingle();
+    if (!active) return;
+    if (error) handleSupabaseError(error, OperationType.GET, 'preferences');
+    callbacks.onPreferences(data ? mapPreferencesRow(data as Record<string, unknown>) : null);
+  };
+
+  void Promise.allSettled([
+    fetchCards(),
+    fetchExpenses(),
+    fetchTransactions(),
+    fetchPayments(),
+    fetchStatements(),
+    fetchBudgets(),
+    fetchIncomes(),
+    fetchReserves(),
+    fetchPreferences(),
+  ]);
+
+  const filter = `owner_id=eq.${userId}`;
+  const channel = supabase
+    .channel(`userdata:${userId}:${Date.now()}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'cards', filter }, () => void fetchCards().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'expenses', filter }, () => void fetchExpenses().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions', filter }, () => void fetchTransactions().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'payments', filter }, () => void fetchPayments().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'statement_records', filter }, () => void fetchStatements().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'budgets', filter }, () => void fetchBudgets().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'incomes', filter }, () => void fetchIncomes().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'reserves', filter }, () => void fetchReserves().catch(() => {}))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'preferences', filter }, () => void fetchPreferences().catch(() => {}))
+    .subscribe();
 
   return () => {
-    unsubs.forEach((u) => u());
+    active = false;
+    void supabase.removeChannel(channel);
   };
 }
 
@@ -184,9 +342,9 @@ export function subscribeToUserData(
 export async function savePreferencesDoc(
   userId: string,
   data: Omit<UserPreferences, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
-  exists: boolean,
+  _exists: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/settings/preferences`;
+  assertSupabaseConfigured();
   const extended: Record<string, unknown> = {};
   if (typeof data.alertDaysBeforeCutoff === 'number') {
     extended.alertDaysBeforeCutoff = Math.min(20, Math.max(1, Math.round(data.alertDaysBeforeCutoff)));
@@ -222,38 +380,21 @@ export async function savePreferencesDoc(
     extended.notifyPendingPayment = data.notifyPendingPayment;
   }
 
-  try {
-    const ref = doc(db, `users/${userId}/settings`, 'preferences');
-    if (exists) {
-      await updateDoc(ref, {
-        displayName: data.displayName.trim(),
-        primaryCurrency: data.primaryCurrency,
-        alertDaysBeforeDue: data.alertDaysBeforeDue,
-        lowAvailabilityThreshold: data.lowAvailabilityThreshold,
-        notifyBudget80: data.notifyBudget80,
-        notifyBudget100: data.notifyBudget100,
-        notifyDueDate: data.notifyDueDate,
-        ...extended,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: userId,
-        displayName: data.displayName.trim(),
-        primaryCurrency: data.primaryCurrency,
-        alertDaysBeforeDue: data.alertDaysBeforeDue,
-        lowAvailabilityThreshold: data.lowAvailabilityThreshold,
-        notifyBudget80: data.notifyBudget80,
-        notifyBudget100: data.notifyBudget100,
-        notifyDueDate: data.notifyDueDate,
-        ...extended,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, exists ? OperationType.UPDATE : OperationType.CREATE, path);
-  }
+  const { error } = await supabase.from('preferences').upsert(
+    {
+      owner_id: userId,
+      display_name: data.displayName.trim(),
+      primary_currency: data.primaryCurrency,
+      alert_days_before_due: data.alertDaysBeforeDue,
+      low_availability_threshold: data.lowAvailabilityThreshold,
+      notify_budget_80: data.notifyBudget80,
+      notify_budget_100: data.notifyBudget100,
+      notify_due_date: data.notifyDueDate,
+      data: extended,
+    },
+    { onConflict: 'owner_id' },
+  );
+  if (error) handleSupabaseError(error, OperationType.WRITE, 'preferences');
 }
 
 // ---- Cards (delegated to CardService) ----
@@ -280,44 +421,48 @@ export async function saveExpenseDoc(
   expense: Omit<Expense, 'ownerId' | 'createdAt' | 'updatedAt'>,
   isUpdate: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/expenses/${expense.id}`;
-  try {
-    const ref = doc(db, `users/${userId}/expenses`, expense.id);
-    const payload = {
-      cardId: expense.cardId,
-      date: expense.date,
-      billingPeriod: expense.billingPeriod,
-      merchant: expense.merchant.trim(),
-      description: expense.description.trim(),
-      category: expense.category,
-      amount: Number(expense.amount),
-      currency: expense.currency,
-      type: expense.type,
-      installments: Math.round(Number(expense.installments)),
-      notes: expense.notes.trim(),
-      updatedAt: serverTimestamp(),
-    };
-    if (isUpdate) {
-      await updateDoc(ref, payload);
-    } else {
-      await setDoc(ref, {
-        ownerId: userId,
+  assertSupabaseConfigured();
+  const payload = {
+    card_id: expense.cardId,
+    date: expense.date,
+    billing_period: expense.billingPeriod,
+    merchant: expense.merchant.trim(),
+    description: expense.description.trim(),
+    category: expense.category,
+    amount: Number(expense.amount),
+    currency: expense.currency,
+    type: expense.type,
+    installments: Math.round(Number(expense.installments)),
+    notes: expense.notes.trim(),
+  };
+  const { error } = isUpdate
+    ? await supabase
+        .from('expenses')
+        .update(payload)
+        .eq('id', expense.id)
+        .eq('owner_id', userId)
+    : await supabase.from('expenses').insert({
+        id: expense.id,
+        owner_id: userId,
         ...payload,
-        createdAt: serverTimestamp(),
       });
-    }
-  } catch (err) {
-    handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+  if (error) {
+    handleSupabaseError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `expenses/${expense.id}`,
+    );
   }
 }
 
 export async function deleteExpenseDoc(userId: string, expenseId: string): Promise<void> {
-  const path = `users/${userId}/expenses/${expenseId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/expenses`, expenseId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('expenses')
+    .delete()
+    .eq('id', expenseId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `expenses/${expenseId}`);
 }
 
 // ---- Payments ----
@@ -326,41 +471,49 @@ export async function savePaymentDoc(
   payment: Omit<Payment, 'ownerId' | 'createdAt' | 'updatedAt'>,
   isUpdate: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/payments/${payment.id}`;
-  try {
-    const ref = doc(db, `users/${userId}/payments`, payment.id);
-    const payload = {
-      cardId: payment.cardId,
-      date: payment.date,
-      billingPeriod: payment.billingPeriod,
-      amount: Number(payment.amount),
-      currency: payment.currency,
-      method: payment.method.trim(),
-      reference: payment.reference.trim(),
-      notes: payment.notes.trim(),
-      updatedAt: serverTimestamp(),
-    };
-    if (isUpdate) {
-      await updateDoc(ref, payload);
-    } else {
-      await setDoc(ref, {
-        ownerId: userId,
+  assertSupabaseConfigured();
+  const amountMinor = Math.round(Number(payment.amount) * 100);
+  const payload = {
+    card_id: payment.cardId,
+    date: payment.date,
+    billing_period: payment.billingPeriod,
+    amount_minor: amountMinor,
+    currency: payment.currency,
+    method: payment.method.trim(),
+    source_account: payment.method.trim(),
+    reference: payment.reference.trim(),
+    notes: payment.notes.trim(),
+  };
+  const { error } = isUpdate
+    ? await supabase
+        .from('payments')
+        .update(payload)
+        .eq('id', payment.id)
+        .eq('owner_id', userId)
+    : await supabase.from('payments').insert({
+        id: payment.id,
+        owner_id: userId,
+        status: 'Contabilizado',
+        idempotency_key: payment.id,
         ...payload,
-        createdAt: serverTimestamp(),
       });
-    }
-  } catch (err) {
-    handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+  if (error) {
+    handleSupabaseError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `payments/${payment.id}`,
+    );
   }
 }
 
 export async function deletePaymentDoc(userId: string, paymentId: string): Promise<void> {
-  const path = `users/${userId}/payments/${paymentId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/payments`, paymentId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('payments')
+    .delete()
+    .eq('id', paymentId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `payments/${paymentId}`);
 }
 
 // ---- Statements ----
@@ -369,57 +522,52 @@ export async function saveStatementDoc(
   statement: Omit<BankStatement, 'ownerId' | 'createdAt' | 'updatedAt'>,
   isUpdate: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/statements/${statement.id}`;
-  try {
-    const ref = doc(db, `users/${userId}/statements`, statement.id);
-    if (isUpdate) {
-      await updateDoc(ref, {
-        period: statement.period,
-        currency: statement.currency,
-        previousBalance: Number(statement.previousBalance),
-        bankBalanceAtCutoff: Number(statement.bankBalanceAtCutoff),
-        minimumPayment: Number(statement.minimumPayment),
-        fullPaymentToAvoidInterest: Number(statement.fullPaymentToAvoidInterest),
-        bankInterest: Number(statement.bankInterest),
-        bankFees: Number(statement.bankFees),
-        bankCredits: Number(statement.bankCredits),
-        cutoffDate: statement.cutoffDate,
-        dueDate: statement.dueDate,
-        notes: statement.notes.trim(),
-        updatedAt: serverTimestamp(),
+  assertSupabaseConfigured();
+  const payload = {
+    card_id: statement.cardId,
+    period: statement.period,
+    currency: statement.currency,
+    previous_balance_minor: Math.round(Number(statement.previousBalance) * 100),
+    bank_balance_at_cutoff_minor: Math.round(Number(statement.bankBalanceAtCutoff) * 100),
+    minimum_payment_minor: Math.round(Number(statement.minimumPayment) * 100),
+    full_payment_to_avoid_interest_minor: Math.round(
+      Number(statement.fullPaymentToAvoidInterest) * 100,
+    ),
+    bank_interest_minor: Math.round(Number(statement.bankInterest) * 100),
+    bank_fees_minor: Math.round(Number(statement.bankFees) * 100),
+    bank_credits_minor: Math.round(Number(statement.bankCredits) * 100),
+    cutoff_date: statement.cutoffDate,
+    due_date: statement.dueDate,
+    notes: statement.notes.trim(),
+  };
+  const { error } = isUpdate
+    ? await supabase
+        .from('statement_records')
+        .update(payload)
+        .eq('id', statement.id)
+        .eq('owner_id', userId)
+    : await supabase.from('statement_records').insert({
+        id: statement.id,
+        owner_id: userId,
+        ...payload,
       });
-    } else {
-      await setDoc(ref, {
-        ownerId: userId,
-        cardId: statement.cardId,
-        period: statement.period,
-        currency: statement.currency,
-        previousBalance: Number(statement.previousBalance),
-        bankBalanceAtCutoff: Number(statement.bankBalanceAtCutoff),
-        minimumPayment: Number(statement.minimumPayment),
-        fullPaymentToAvoidInterest: Number(statement.fullPaymentToAvoidInterest),
-        bankInterest: Number(statement.bankInterest),
-        bankFees: Number(statement.bankFees),
-        bankCredits: Number(statement.bankCredits),
-        cutoffDate: statement.cutoffDate,
-        dueDate: statement.dueDate,
-        notes: statement.notes.trim(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+  if (error) {
+    handleSupabaseError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `statement_records/${statement.id}`,
+    );
   }
 }
 
 export async function deleteStatementDoc(userId: string, statementId: string): Promise<void> {
-  const path = `users/${userId}/statements/${statementId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/statements`, statementId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('statement_records')
+    .delete()
+    .eq('id', statementId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `statement_records/${statementId}`);
 }
 
 // ---- Budgets ----
@@ -428,69 +576,80 @@ export async function saveBudgetDoc(
   budget: Omit<MonthlyBudget, 'ownerId' | 'createdAt' | 'updatedAt'>,
   isUpdate: boolean,
 ): Promise<void> {
-  const path = `users/${userId}/budgets/${budget.id}`;
-  try {
-    const ref = doc(db, `users/${userId}/budgets`, budget.id);
-    const payload = {
-      category: budget.category,
-      month: budget.month,
-      currency: budget.currency,
-      limitAmount: Number(budget.limitAmount),
-      updatedAt: serverTimestamp(),
-    };
-    if (isUpdate) {
-      await updateDoc(ref, payload);
-    } else {
-      await setDoc(ref, {
-        ownerId: userId,
+  assertSupabaseConfigured();
+  const payload = {
+    category: budget.category,
+    month: budget.month,
+    currency: budget.currency,
+    limit_amount: Number(budget.limitAmount),
+  };
+  const { error } = isUpdate
+    ? await supabase
+        .from('budgets')
+        .update(payload)
+        .eq('id', budget.id)
+        .eq('owner_id', userId)
+    : await supabase.from('budgets').insert({
+        id: budget.id,
+        owner_id: userId,
         ...payload,
-        createdAt: serverTimestamp(),
       });
-    }
-  } catch (err) {
-    handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+  if (error) {
+    handleSupabaseError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `budgets/${budget.id}`,
+    );
   }
 }
 
 export async function deleteBudgetDoc(userId: string, budgetId: string): Promise<void> {
-  const path = `users/${userId}/budgets/${budgetId}`;
-  try {
-    await deleteDoc(doc(db, `users/${userId}/budgets`, budgetId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  assertSupabaseConfigured();
+  const { error } = await supabase
+    .from('budgets')
+    .delete()
+    .eq('id', budgetId)
+    .eq('owner_id', userId);
+  if (error) handleSupabaseError(error, OperationType.DELETE, `budgets/${budgetId}`);
 }
 
 /**
- * Restores a validated CrediControl v2 backup into Cloud Firestore for an authenticated verified user.
- * Existing documents with the same ID are preserved (never overwritten) to protect audit trails
- * and reconciled snapshots. Cards are restored first because dependent rules enforce cardExists().
+ * Restores a validated CrediControl v2 backup into Supabase PostgreSQL.
+ * Existing rows with the same ID are skipped (never overwritten) to protect audit trails.
  */
 export async function restoreUserBackup(
   userId: string,
   backup: CrediControlBackupPayloadV2,
 ): Promise<{ imported: number; skipped: number }> {
+  assertSupabaseConfigured();
   let imported = 0;
   let skipped = 0;
-  const basePath = `users/${userId}/restore`;
 
   try {
-    // 1. Cards first (required by cardExists() rules on transactions, payments, statements, reserves)
+    // 1. Cards first (required by foreign keys on dependent tables)
     for (const card of backup.cards) {
-      const ref = doc(db, `users/${userId}/cards`, card.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('cards')
+        .select('id')
+        .eq('id', card.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
-      await setDoc(ref, buildCardFirestorePayload(userId, card, true));
+      const { error } = await supabase.from('cards').insert(buildCardDbRow(userId, card));
+      if (error) throw error;
       imported++;
     }
 
-    // 2. Preferences (only create if absent so current device/alert config isn't wiped)
-    const prefRef = doc(db, `users/${userId}/settings`, 'preferences');
-    const prefSnap = await getDoc(prefRef);
-    if (!prefSnap.exists()) {
+    // 2. Preferences (only create if absent)
+    const { data: prefExists } = await supabase
+      .from('preferences')
+      .select('owner_id')
+      .eq('owner_id', userId)
+      .maybeSingle();
+    if (!prefExists) {
       await savePreferencesDoc(userId, backup.preferences, false);
       imported++;
     } else {
@@ -499,9 +658,13 @@ export async function restoreUserBackup(
 
     // 3. Monthly budgets
     for (const b of backup.budgets) {
-      const ref = doc(db, `users/${userId}/budgets`, b.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('budgets')
+        .select('id')
+        .eq('id', b.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
@@ -511,132 +674,132 @@ export async function restoreUserBackup(
 
     // 4. Incomes + initial audit entry
     for (const inc of backup.incomes) {
-      const ref = doc(db, `users/${userId}/incomes`, inc.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('incomes')
+        .select('id')
+        .eq('id', inc.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
-      const batch = writeBatch(db);
-      batch.set(ref, {
-        ownerId: userId,
+      const { error } = await supabase.from('incomes').insert({
+        id: inc.id,
+        owner_id: userId,
         name: inc.name.trim(),
         category: inc.category,
-        amount: Math.round(inc.amountMinor),
-        amountUnit: 'minor',
+        amount_minor: Math.round(inc.amountMinor),
         currency: inc.currency,
         date: inc.date,
-        billingPeriod: inc.billingPeriod,
+        billing_period: inc.billingPeriod,
         frequency: inc.frequency,
         description: inc.description.trim(),
         status: inc.status,
         reconciled: Boolean(inc.reconciled),
-        idempotencyKey: inc.idempotencyKey || inc.id,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        idempotency_key: inc.idempotencyKey || inc.id,
       });
-      batch.set(
-        doc(db, `users/${userId}/incomes/${inc.id}/auditLog`, `aud_${inc.id}_restored`),
-        {
-          ownerId: userId,
-          entityId: inc.id,
-          action: 'created',
-          reason: 'Restaurado desde respaldo JSON',
-          newStatus: inc.status,
-          newAmountMinor: Math.round(inc.amountMinor),
-          createdAt: serverTimestamp(),
-        },
-      );
-      await batch.commit();
+      if (error) throw error;
+      await supabase.from('income_audit_logs').insert({
+        id: `aud_${inc.id}_restored`,
+        owner_id: userId,
+        income_id: inc.id,
+        action: 'created',
+        reason: 'Restaurado desde respaldo JSON',
+        new_status: inc.status,
+        new_amount_minor: Math.round(inc.amountMinor),
+      });
       imported++;
     }
 
     // 5. Transactions + initial audit entry
     for (const tx of backup.transactions) {
-      const ref = doc(db, `users/${userId}/transactions`, tx.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('transactions')
+        .select('id')
+        .eq('id', tx.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
-      const batch = writeBatch(db);
-      const txPayload: Record<string, unknown> = {
-        ownerId: userId,
-        cardId: tx.cardId,
+      const { error } = await supabase.from('transactions').insert({
+        id: tx.id,
+        owner_id: userId,
+        card_id: tx.cardId,
         date: tx.date,
-        billingPeriod: tx.billingPeriod,
+        billing_period: tx.billingPeriod,
         merchant: tx.merchant.trim(),
         description: tx.description.trim(),
         category: tx.category,
-        amount: Math.round(tx.amountMinor),
-        amountUnit: 'minor',
+        amount_minor: Math.round(tx.amountMinor),
         currency: tx.currency,
         type: tx.type,
         direction: tx.direction,
         status: tx.status,
-        installmentCount: Math.max(1, Math.round(tx.installmentCount)),
-        installmentsPaid: Math.min(
+        installment_count: Math.max(1, Math.round(tx.installmentCount)),
+        installments_paid: Math.min(
           Math.max(1, Math.round(tx.installmentCount)),
           Math.max(0, Math.round(tx.installmentsPaid)),
         ),
-        idempotencyKey: tx.idempotencyKey || tx.id,
+        idempotency_key: tx.idempotencyKey || tx.id,
+        related_transaction_id: tx.relatedTransactionId || null,
         notes: tx.notes.trim(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (tx.relatedTransactionId) {
-        txPayload.relatedTransactionId = tx.relatedTransactionId;
-      }
-      batch.set(ref, txPayload);
-      batch.set(
-        doc(db, `users/${userId}/transactions/${tx.id}/auditLog`, `aud_${tx.id}_restored`),
-        {
-          ownerId: userId,
-          entityId: tx.id,
-          action: 'created',
-          reason: 'Restaurado desde respaldo JSON',
-          newStatus: tx.status,
-          newAmountMinor: Math.round(tx.amountMinor),
-          createdAt: serverTimestamp(),
-        },
-      );
-      await batch.commit();
-      imported++;
-    }
-
-    // 6. Payments (V2 minor units)
-    for (const pay of backup.payments) {
-      const ref = doc(db, `users/${userId}/payments`, pay.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        skipped++;
-        continue;
-      }
-      await setDoc(ref, {
-        ownerId: userId,
-        cardId: pay.cardId,
-        date: pay.date,
-        billingPeriod: pay.billingPeriod,
-        amount: Math.round(pay.amountMinor),
-        amountUnit: 'minor',
-        currency: pay.currency,
-        method: pay.method.trim(),
-        sourceAccount: pay.sourceAccount.trim(),
-        reference: pay.reference.trim(),
-        status: pay.status,
-        idempotencyKey: pay.idempotencyKey || pay.id,
-        notes: pay.notes.trim(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      });
+      if (error) throw error;
+      await supabase.from('transaction_audit_logs').insert({
+        id: `aud_${tx.id}_restored`,
+        owner_id: userId,
+        transaction_id: tx.id,
+        action: 'created',
+        reason: 'Restaurado desde respaldo JSON',
+        new_status: tx.status,
+        new_amount_minor: Math.round(tx.amountMinor),
       });
       imported++;
     }
 
-    // 7. Statement records (attachment stripped safely in backup; preserved if ID already exists)
+    // 6. Payments
+    for (const pay of backup.payments) {
+      const { data: exists } = await supabase
+        .from('payments')
+        .select('id')
+        .eq('id', pay.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
+        skipped++;
+        continue;
+      }
+      const { error } = await supabase.from('payments').insert({
+        id: pay.id,
+        owner_id: userId,
+        card_id: pay.cardId,
+        date: pay.date,
+        billing_period: pay.billingPeriod,
+        amount_minor: Math.round(pay.amountMinor),
+        currency: pay.currency,
+        method: pay.method.trim(),
+        source_account: pay.sourceAccount.trim(),
+        reference: pay.reference.trim(),
+        status: pay.status,
+        idempotency_key: pay.idempotencyKey || pay.id,
+        notes: pay.notes.trim(),
+      });
+      if (error) throw error;
+      imported++;
+    }
+
+    // 7. Statement records
     for (const stmt of backup.statementRecords) {
-      const ref = doc(db, `users/${userId}/statements`, stmt.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('statement_records')
+        .select('id')
+        .eq('id', stmt.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
@@ -652,30 +815,33 @@ export async function restoreUserBackup(
       imported++;
     }
 
-    // 8. Reserves (must start with accumulatedAmount == 0 on create, then record initial movement)
+    // 8. Reserves (create with 0 accumulated, then append initial movement)
     for (const res of backup.reserves) {
-      const ref = doc(db, `users/${userId}/reserves`, res.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const { data: exists } = await supabase
+        .from('reserves')
+        .select('id')
+        .eq('id', res.id)
+        .eq('owner_id', userId)
+        .maybeSingle();
+      if (exists) {
         skipped++;
         continue;
       }
       const initialStatus =
         res.status === 'Completada' && res.accumulatedAmountMinor > 0 ? 'Activa' : res.status;
-      await setDoc(ref, {
-        ownerId: userId,
+      const { error } = await supabase.from('reserves').insert({
+        id: res.id,
+        owner_id: userId,
         name: res.name.trim(),
-        cardId: res.cardId,
-        targetAmount: Math.round(res.targetAmountMinor),
-        accumulatedAmount: 0,
-        amountUnit: 'minor',
+        card_id: res.cardId,
+        target_amount_minor: Math.round(res.targetAmountMinor),
+        accumulated_amount_minor: 0,
         currency: res.currency,
-        targetDate: res.targetDate,
+        target_date: res.targetDate,
         status: initialStatus,
         notes: res.notes.trim(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
+      if (error) throw error;
       if (res.accumulatedAmountMinor > 0) {
         const movDate = res.targetDate || new Date().toISOString().slice(0, 10);
         await recordReserveCashflowAtomic(
@@ -693,7 +859,6 @@ export async function restoreUserBackup(
 
     return { imported, skipped };
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, basePath);
-    throw err;
+    handleSupabaseError(err, OperationType.WRITE, 'restore');
   }
 }

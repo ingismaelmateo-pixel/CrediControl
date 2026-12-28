@@ -1,31 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import {
-  browserLocalPersistence,
-  browserSessionPersistence,
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  reload,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  setPersistence,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
 import { toast } from 'sonner';
-import { auth, googleProvider, testConnection } from '../lib/firebase';
-import { mapFirebaseAuthError } from '../utils/authValidation';
+import {
+  isSupabaseConfigured,
+  mapSupabaseUser,
+  supabase,
+  type AppUser,
+} from '../lib/supabase';
+import { mapSupabaseAuthError } from '../utils/authValidation';
 
 export interface SignInOptions {
   rememberSession?: boolean;
 }
 
 export interface AuthContextValue {
-  user: User | null;
+  user: AppUser | null;
   authReady: boolean;
   isDemoMode: false;
+  isSupabaseConfigured: boolean;
+  isPasswordRecovery: boolean;
   signInWithGoogle: (options?: SignInOptions) => Promise<boolean>;
   signInWithEmail: (
     email: string,
@@ -36,8 +28,9 @@ export interface AuthContextValue {
     displayName: string,
     email: string,
     password: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; requiresEmailConfirmation?: boolean }>;
   resetPassword: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  updatePassword: (newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   resendVerificationEmail: () => Promise<void>;
   refreshUser: () => Promise<void>;
   logout: () => Promise<void>;
@@ -45,54 +38,102 @@ export interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-async function applySessionPersistence(rememberSession = true): Promise<void> {
-  try {
-    await setPersistence(
-      auth,
-      rememberSession ? browserLocalPersistence : browserSessionPersistence,
-    );
-  } catch {
-    // Fallback to default Firebase persistence if storage is restricted
-  }
-}
+const UNCONFIGURED_MSG =
+  'Falta configurar VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY para conectar con Supabase.';
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<AppUser | null>(null);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
 
   useEffect(() => {
-    void testConnection();
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
+    if (!isSupabaseConfigured) {
+      setUser(null);
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        setUser(mapSupabaseUser(data.session?.user ?? null));
+        setAuthReady(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setUser(null);
+        setAuthReady(true);
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      } else if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+      }
+      setUser(mapSupabaseUser(session?.user ?? null));
       setAuthReady(true);
     });
-    return unsub;
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
-  const signInWithGoogle = useCallback(async (options?: SignInOptions) => {
+  const signInWithGoogle = useCallback(async (_options?: SignInOptions) => {
+    if (!isSupabaseConfigured) {
+      toast.error(UNCONFIGURED_MSG);
+      return false;
+    }
     try {
-      await applySessionPersistence(options?.rememberSession ?? true);
-      await signInWithPopup(auth, googleProvider);
-      toast.success('Sesión iniciada correctamente.');
-      return true;
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}/`,
+        },
+      });
+      if (error) {
+        const msg = mapSupabaseAuthError(error);
+        if (msg) toast.error(msg);
+        return false;
+      }
+      return false;
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      const msg = mapFirebaseAuthError(code);
+      const msg = mapSupabaseAuthError(err);
       if (msg) toast.error(msg);
       return false;
     }
   }, []);
 
   const signInWithEmail = useCallback(
-    async (email: string, password: string, options?: SignInOptions) => {
+    async (email: string, password: string, _options?: SignInOptions) => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: UNCONFIGURED_MSG, code: 'supabase_unconfigured' };
+      }
       try {
-        await applySessionPersistence(options?.rememberSession ?? true);
-        await signInWithEmailAndPassword(auth, email.trim(), password);
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+        if (error) {
+          return {
+            ok: false,
+            error: mapSupabaseAuthError(error),
+            code: error.code || error.message,
+          };
+        }
+        setUser(mapSupabaseUser(data.user));
         toast.success('Sesión iniciada correctamente.');
         return { ok: true };
       } catch (err) {
-        const code = (err as { code?: string })?.code || '';
-        return { ok: false, error: mapFirebaseAuthError(code), code };
+        return { ok: false, error: mapSupabaseAuthError(err) };
       }
     },
     [],
@@ -100,53 +141,102 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const registerWithEmail = useCallback(
     async (displayName: string, email: string, password: string) => {
+      if (!isSupabaseConfigured) {
+        return { ok: false, error: UNCONFIGURED_MSG };
+      }
       try {
-        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-        await updateProfile(cred.user, { displayName: displayName.trim() });
-        try {
-          await sendEmailVerification(cred.user);
-        } catch (verifyErr) {
-          console.warn('No se pudo enviar verificación automática:', verifyErr);
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: {
+            emailRedirectTo: `${window.location.origin}/`,
+            data: {
+              full_name: displayName.trim(),
+              name: displayName.trim(),
+            },
+          },
+        });
+        if (error) {
+          return { ok: false, error: mapSupabaseAuthError(error) };
         }
-        setUser(auth.currentUser);
-        toast.success('Cuenta creada. Te enviamos un correo para verificar tu dirección.');
-        return { ok: true };
+        const requiresEmailConfirmation = !data.session;
+        if (data.session?.user) {
+          setUser(mapSupabaseUser(data.session.user));
+          toast.success('Cuenta creada correctamente.');
+        } else {
+          toast.success('Cuenta creada. Revisa tu correo para confirmar tu cuenta.');
+        }
+        return { ok: true, requiresEmailConfirmation };
       } catch (err) {
-        const code = (err as { code?: string })?.code || '';
-        return { ok: false, error: mapFirebaseAuthError(code) };
+        return { ok: false, error: mapSupabaseAuthError(err) };
       }
     },
     [],
   );
 
   const resetPassword = useCallback(async (email: string) => {
+    if (!isSupabaseConfigured) {
+      return { ok: false, error: UNCONFIGURED_MSG };
+    }
     try {
-      await sendPasswordResetEmail(auth, email.trim());
+      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: `${window.location.origin}/recuperar-contrasena`,
+      });
+      if (error) {
+        return { ok: false, error: mapSupabaseAuthError(error) };
+      }
       return { ok: true };
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      return { ok: false, error: mapFirebaseAuthError(code) };
+      return { ok: false, error: mapSupabaseAuthError(err) };
+    }
+  }, []);
+
+  const updatePassword = useCallback(async (newPassword: string) => {
+    if (!isSupabaseConfigured) {
+      return { ok: false, error: UNCONFIGURED_MSG };
+    }
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        return { ok: false, error: mapSupabaseAuthError(error) };
+      }
+      setIsPasswordRecovery(false);
+      toast.success('Contraseña actualizada correctamente.');
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapSupabaseAuthError(err) };
     }
   }, []);
 
   const resendVerificationEmail = useCallback(async () => {
-    if (!auth.currentUser) return;
+    if (!isSupabaseConfigured || !user?.email) return;
     try {
-      await sendEmailVerification(auth.currentUser);
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: user.email,
+        options: {
+          emailRedirectTo: `${window.location.origin}/`,
+        },
+      });
+      if (error) {
+        toast.error(mapSupabaseAuthError(error));
+        return;
+      }
       toast.success('Correo de verificación reenviado.');
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      toast.error(mapFirebaseAuthError(code));
+      toast.error(mapSupabaseAuthError(err));
     }
-  }, []);
+  }, [user?.email]);
 
   const refreshUser = useCallback(async () => {
-    if (!auth.currentUser) return;
+    if (!isSupabaseConfigured) return;
     try {
-      await reload(auth.currentUser);
-      setUser(auth.currentUser);
-      if (auth.currentUser.emailVerified) {
-        toast.success('Correo verificado. Ya puedes guardar tus datos en la nube.');
+      const { data, error } = await supabase.auth.getUser();
+      if (error) throw error;
+      const mapped = mapSupabaseUser(data.user);
+      setUser(mapped);
+      if (mapped?.emailVerified) {
+        toast.success('Correo verificado. Ya puedes sincronizar tus datos en Supabase.');
       } else {
         toast.info('Tu correo aún aparece sin verificar. Revisa tu bandeja o spam.');
       }
@@ -156,8 +246,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setUser(null);
+      return;
+    }
     try {
-      await signOut(auth);
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      setUser(null);
+      setIsPasswordRecovery(false);
       toast.success('Sesión cerrada.');
     } catch {
       toast.error('No se pudo cerrar la sesión.');
@@ -169,10 +266,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       user,
       authReady,
       isDemoMode: false,
+      isSupabaseConfigured,
+      isPasswordRecovery,
       signInWithGoogle,
       signInWithEmail,
       registerWithEmail,
       resetPassword,
+      updatePassword,
       resendVerificationEmail,
       refreshUser,
       logout,
@@ -180,10 +280,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       user,
       authReady,
+      isPasswordRecovery,
       signInWithGoogle,
       signInWithEmail,
       registerWithEmail,
       resetPassword,
+      updatePassword,
       resendVerificationEmail,
       refreshUser,
       logout,

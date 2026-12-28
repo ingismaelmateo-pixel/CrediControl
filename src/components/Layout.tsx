@@ -584,7 +584,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <div className="flex items-center gap-2">
                 <MailCheck className="h-4 w-4 shrink-0 text-amber-700" />
                 <span>
-                  Verifica tu correo electrónico (<strong>{user?.email}</strong>) para habilitar el guardado seguro en Firestore.
+                  Verifica tu correo electrónico (<strong>{user?.email}</strong>) para habilitar el guardado seguro en Supabase.
                 </span>
               </div>
               <div className="flex items-center gap-2">

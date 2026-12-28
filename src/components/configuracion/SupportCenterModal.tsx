@@ -108,7 +108,7 @@ export function SupportCenterModal({
                     <strong className="text-[#0F2749]">Actualización de caché PWA:</strong> si ves una pantalla desactualizada tras una mejora, pulsa <em>Buscar actualizaciones</em> abajo.
                   </li>
                   <li>
-                    <strong className="text-[#0F2749]">Verificación de correo:</strong> Cloud Firestore exige correo verificado para guardar registros personales.
+                    <strong className="text-[#0F2749]">Verificación de correo:</strong> Supabase Auth protege el acceso y las políticas RLS restringen tus datos a tu cuenta.
                   </li>
                   <li>
                     <strong className="text-[#0F2749]">Sin conexión e idempotencia:</strong> tus consumos, pagos e ingresos evitan duplicados al reconectar.
@@ -157,7 +157,7 @@ export function SupportCenterModal({
                   >
                     <option value="Sincronización y respaldos">Sincronización y respaldos</option>
                     <option value="Estados de cuenta y conciliación">Estados de cuenta y conciliación</option>
-                    <option value="Notificaciones Push (FCM)">Notificaciones Push (FCM)</option>
+                    <option value="Notificaciones y alertas">Notificaciones y alertas</option>
                     <option value="Reportes y exportaciones">Reportes y exportaciones</option>
                   </select>
                 </div>

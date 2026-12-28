@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   evaluatePasswordStrength,
   isValidEmail,
-  mapFirebaseAuthError,
+  mapSupabaseAuthError,
   sanitizePostLoginRedirect,
   validateLoginForm,
   validateRegisterForm,
@@ -71,10 +71,10 @@ test('sanitizePostLoginRedirect preserves safe app routes and blocks external or
   assert.equal(sanitizePostLoginRedirect(undefined), '/');
 });
 
-test('mapFirebaseAuthError translates common error codes cleanly to Spanish', () => {
-  assert.match(mapFirebaseAuthError('auth/invalid-credential'), /incorrectos/i);
-  assert.match(mapFirebaseAuthError('auth/email-already-in-use'), /Ya existe/i);
-  assert.match(mapFirebaseAuthError('auth/operation-not-allowed'), /habilitado/i);
-  assert.match(mapFirebaseAuthError('auth/popup-blocked'), /bloqueó/i);
-  assert.equal(mapFirebaseAuthError('auth/popup-closed-by-user'), '');
+test('mapSupabaseAuthError translates common Supabase Auth errors cleanly to Spanish', () => {
+  assert.match(mapSupabaseAuthError('Invalid login credentials'), /incorrectos/i);
+  assert.match(mapSupabaseAuthError('User already registered'), /Ya existe/i);
+  assert.match(mapSupabaseAuthError('Email not confirmed'), /confirmar/i);
+  assert.match(mapSupabaseAuthError('Unsupported provider: provider is not enabled'), /habilitado/i);
+  assert.match(mapSupabaseAuthError('Failed to fetch'), /Error de red/i);
 });
