@@ -2,7 +2,8 @@ import { createClient, type SupabaseClient, type User as SupabaseUser } from '@s
 
 export const SUPABASE_STORAGE_BUCKET = 'credicontrol-files';
 
-const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
+const rawUrlInput = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
+const rawUrl = rawUrlInput.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
 const rawAnonKey =
   (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() ||
   (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined)?.trim() ||
